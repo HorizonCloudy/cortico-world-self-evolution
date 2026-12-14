@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Self Evolution Warning Icon">
+  <title>Self Evolution (Unbounded Host Access)</title>
+  <rect width="256" height="256" rx="56" fill="#18181B"/>
+  <path d="M128 38 L224 204 A14 14 0 0 1 212 224 L44 224 A14 14 0 0 1 32 204 Z" fill="#FACC15" stroke="#FEF08A" stroke-width="6" stroke-linejoin="round"/>
+  <rect x="116" y="92" width="24" height="68" rx="12" fill="#18181B"/>
+  <circle cx="128" cy="186" r="14" fill="#18181B"/>
+</svg>

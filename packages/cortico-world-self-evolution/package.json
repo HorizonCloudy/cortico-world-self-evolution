@@ -45,7 +45,8 @@
         "displayName": "Self Evolution",
         "description": "Ergonomics-first host workspace World for Cortico: N:hh| line-hash edits, #symbol slices, 10s auto-backgrounding, persistent REPL sessions, post-write syntax gate, and atomic preimage rollback."
       }
-    }
+    },
+    "icon": "assets/icon.svg"
   },
   "files": [
     "bin",
@@ -55,7 +56,8 @@
     "describe.json",
     "package.json",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "assets"
   ],
   "scripts": {
     "describe": "node scripts/describe.mjs",
