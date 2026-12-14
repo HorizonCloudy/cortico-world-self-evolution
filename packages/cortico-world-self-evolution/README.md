@@ -1,4 +1,3 @@
-```
 # cortico-world-self-evolution (v3.0.0)
 
 > 以顺手为第一原则的 Cortico 宿主机工作区 World（`workspace_read` / `workspace_edit` / `workspace_write` / `workspace_search` / `workspace_run` / `workspace_job` + `wse` 前像回滚 CLI）。
@@ -49,4 +48,3 @@ npm install cortico-world-self-evolution
 ```
 
 Full Step 1 bundle (including `cortico-world-peer-stream`, Cortico Core `runtime-patches/`, `evo`/`kit`/`dispatch` toolkit, and field experience notes): <https://github.com/rtmhjx/cortico-world-self-evolution>
-```
