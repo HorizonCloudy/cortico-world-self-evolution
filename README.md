@@ -7,8 +7,8 @@
 > **版本分流说明 / Edition Split**：本仓库自 **v3.0.0** 起切换为「以顺手为第一原则」的新一代自进化工作区三件套（Step 1）；原 v2.x 沙箱安全优先版（含 Podman/Docker/bwrap/WSL2 OS 沙箱支线与人工 Apply Gate）已独立迁移至 [`rtmhjx/cortico-world-super-agent`](https://github.com/rtmhjx/cortico-world-super-agent)（npm: [`cortico-world-super-agent@3.0.0`](https://www.npmjs.com/package/cortico-world-super-agent)）。
 
 > **安装边界（必装 vs 可选）**：
-> - **单脑起步（必装仅 1 个 World）**：只装 npm 包 `cortico-world-self-evolution@3.0.0` 即可在原版 Cortico 上直接运行全部 6 个工作区工具与 `wse` 回滚 CLI。
-> - **双脑/多事件流（按需加装第 2 个 World）**：需要独立副脑并行执行任务时，再在副脑实例加装 `cortico-world-peer-stream@0.2.4`（配合 `toolkit/` 的 `dispatch`）。
+> - **单脑起步（必装仅 1 个 World）**：只装 npm 包 `cortico-world-self-evolution@3.0.1` 即可在原版 Cortico 上直接运行全部 6 个工作区工具与 `wse` 回滚 CLI。
+> - **双脑/多事件流（按需加装第 2 个 World）**：需要独立副脑并行执行任务时，再在副脑实例加装 `cortico-world-peer-stream@0.2.5`（配合 `toolkit/` 的 `dispatch`）。
 > - **Cortico Core 补丁（可选，推荐）**：`runtime-patches/` 对 Cortico Core 做了 2 份轻量增量补丁（纯文本首行锚折叠、按工具 `maxResultChars`、传输 `integrity` 透传、300s 截断提示）及 `reload-prefix` 设计文档；不打补丁也能跑，打上后长文件与高并发体验完整。
 
 ---

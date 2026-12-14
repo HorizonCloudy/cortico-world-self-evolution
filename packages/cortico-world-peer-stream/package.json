@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-peer-stream",
-  "version": "0.2.4",
+  "version": "0.2.5",
   "type": "module",
   "description": "Zero-dependency Cortico World API 6 bridge for an independent worker event stream receiving dispatch/steer/cancel directives over loopback HTTP and reporting structured progress back to the main brain.",
   "repository": {
@@ -11,7 +11,7 @@
   "main": "./src/world.mjs",
   "exports": "./src/world.mjs",
   "bin": {
-    "peer-cli": "./src/peer-cli.mjs"
+    "peer-cli": "src/peer-cli.mjs"
   },
   "engines": {
     "node": ">=24"

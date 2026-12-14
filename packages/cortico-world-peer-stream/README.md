@@ -1,4 +1,4 @@
-# cortico-world-peer-stream (v0.2.4)
+# cortico-world-peer-stream (v0.2.5)
 
 > 零外部依赖的 Cortico World API 6 独立副事件流回环桥：让主脑通过 `127.0.0.1` 向独立 Worker 事件流派单（`dispatch`）、插话纠偏（`steer`）与取消（`cancel`），并经 `peer_report` 结构化回报进度。
 >

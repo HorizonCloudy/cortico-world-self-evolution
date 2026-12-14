@@ -1,4 +1,4 @@
-# cortico-world-self-evolution (v3.0.0)
+# cortico-world-self-evolution (v3.0.1)
 
 > 以顺手为第一原则的 Cortico 宿主机工作区 World（`workspace_read` / `workspace_edit` / `workspace_write` / `workspace_search` / `workspace_run` / `workspace_job` + `wse` 前像回滚 CLI）。
 >
