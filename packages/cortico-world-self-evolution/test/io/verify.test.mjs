@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { checkSyntax } from '../../src/io/verify.mjs';
+
+test('checkSyntax covers 6 extensions, P2 regressions, 2MiB cap, ENOENT/timeout/abort, and 4-slot semaphore', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'wse-verify-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'cjs-pkg'), { recursive: true });
+  await mkdir(join(root, 'py-dir'), { recursive: true });
+  await writeFile(join(root, 'cjs-pkg', 'package.json'), '{"type":"commonjs"}\n', 'utf8');
+
+  const valid = [
+    ['ok.json', '{"a": 1, "b": [true, null]}\n'],
+    ['ok.mjs', 'export const answer = 42;\n'],
+    ['ok.cjs', 'module.exports = { answer: 42 };\n'],
+    ['cjs-pkg/esm-ok.js', 'import { join } from "node:path";\nexport const p = join("a", "b");\n'],
+    // P2 regression #1: valid CJS .js with import/export inside template/comments + top-level return
+    ['cjs-pkg/cjs-return.js', 'const doc = `\nimport x from "y";\nexport const z = 1;\n`;\nif (process.env.SKIP) return;\n'],
+    ['py-dir/ok.py', 'def add(a, b):\n    return a + b\n'],
+    ['ok.sh', '#!/usr/bin/env bash\nif [ -n "${HOME:-}" ]; then\n  echo ok\nfi\n'],
+  ];
+  for (const [rel, text] of valid) {
+    const p = join(root, rel);
+    await writeFile(p, text, 'utf8');
+    assert.equal(await checkSyntax(p, text), null, `expected ${rel} to pass`);
+  }
+  assert.equal(existsSync(join(root, 'py-dir', '__pycache__')), false);
+
+  const invalid = [
+    ['bad.json', '{\n  "a": 1\n  "b": 2\n}\n', /^L3:3\s+/],
+    ['bad.mjs', 'const a = 1;\nconst b = ;\n', /^L2:11\s+/],
+    ['bad.cjs', 'const x = 1 2;\n', /^L1:13\s+/],
+    ['cjs-pkg/esm-bad.js', 'import x from "node:fs";\nconst broken = ;\n', /^L2:16\s+/],
+    ['py-dir/bad.py', 'def f():\n    x = (\n', /^L2:\d+\s+/],
+    ['bad.sh', 'if true; then\n  echo hi\n', /^L3:1\s+/],
+  ];
+  for (const [rel, text, pat] of invalid) {
+    const p = join(root, rel);
+    await writeFile(p, text, 'utf8');
+    const err = await checkSyntax(p, text);
+    assert.equal(typeof err, 'string', `expected error for ${rel}`);
+    assert.match(err, pat, `unexpected error for ${rel}: ${err}`);
+    assert.doesNotMatch(err, /[\r\n]/);
+    assert.ok(err.length <= 180);
+  }
+
+  // P2 regression #2: non-standard .sh error strips absolute targetPath prefix
+  const mockBash = join(root, 'mock-bash.sh');
+  const targetSh = join(root, 'custom.sh');
+  await writeFile(targetSh, 'echo ok\n', 'utf8');
+  await writeFile(mockBash, '#!/bin/sh\necho "$2: unexpected token near EOF" >&2\nexit 2\n', 'utf8');
+  await chmod(mockBash, 0o755);
+  const shErr = await checkSyntax(targetSh, 'echo ok\n', undefined, { bins: { bash: mockBash } });
+  assert.equal(shErr, 'unexpected token near EOF');
+  assert.equal(shErr.includes(root), false);
+
+  // Non-code & >2 MiB skip silently
+  assert.equal(await checkSyntax(join(root, 'notes.md'), '# broken [[[\n'), null);
+  assert.equal(await checkSyntax(join(root, 'huge.json'), '{"a":' + ' '.repeat(2 * 1024 * 1024 + 32) + '}'), null);
+
+  // Missing interpreters, aborted signal, and timeout return null safely
+  assert.equal(await checkSyntax(join(root, 'py-dir', 'bad.py'), 'x = (\n', undefined, { bins: { python3: 'no-py-xyz' } }), null);
+  assert.equal(await checkSyntax(join(root, 'bad.sh'), 'if true; then\n', undefined, { bins: { bash: 'no-sh-xyz' } }), null);
+  assert.equal(await checkSyntax(join(root, 'bad.mjs'), 'const b = ;\n', undefined, { bins: { node: 'no-node-xyz' } }), null);
+  assert.equal(await checkSyntax(join(root, 'bad.mjs'), 'const b = ;\n', AbortSignal.abort()), null);
+  assert.equal(await checkSyntax(join(root, 'bad.mjs'), 'const b = ;\n', undefined, { timeoutMs: 1 }), null);
+
+  // Concurrency > 4 slots
+  const batch = await Promise.all(
+    Array.from({ length: 8 }, (_, i) =>
+      checkSyntax(join(root, i % 2 === 0 ? 'ok.mjs' : 'bad.mjs'), i % 2 === 0 ? 'export const v = 1;\n' : 'const b = ;\n'),
+    ),
+  );
+  assert.deepEqual(batch.map(r => r === null), [true, false, true, false, true, false, true, false]);
+});
+
+test('#11: checkSyntax covers .ts/.mts/.cts (stripTypeScriptTypes) and .xml/.toml/.yaml/.yml via python3', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'wse-verify-ext-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const valid = [
+    ['ok.ts', 'enum Mode { Fast = 1 }\nexport function add(a: number, b: number): number { return a + b + Mode.Fast; }\n'],
+    ['ok.mts', 'export type Box<T> = { value: T };\nexport const box: Box<string> = { value: "hi" };\n'],
+    ['ok.xml', '<?xml version="1.0"?><root><item id="1">ok</item></root>\n'],
+    ['ok.toml', '[server]\nport = 8080\ntags = ["a", "b"]\n'],
+    ['ok.yaml', 'name: demo\nitems:\n  - one\n  - two\n'],
+    ['ok.yml', 'enabled: true\ncount: 3\n'],
+  ];
+  for (const [rel, text] of valid) {
+    const p = join(root, rel);
+    await writeFile(p, text, 'utf8');
+    assert.equal(await checkSyntax(p, text), null, `expected ${rel} to pass`);
+  }
+
+  const invalid = [
+    ['bad.ts', 'export const x: number = ;\n', /^L1:\d+\s+/],
+    ['bad.xml', '<root>\n  <item>unclosed\n</root>\n', /^L3:\d+\s+/],
+    ['bad.toml', '[server]\nport = = 8080\n', /^L2:\d+\s+/],
+    ['bad.yaml', 'name: [1, 2\nother: 3\n', /^L\d+:\d+\s+/],
+  ];
+  for (const [rel, text, pat] of invalid) {
+    const p = join(root, rel);
+    await writeFile(p, text, 'utf8');
+    const err = await checkSyntax(p, text);
+    assert.equal(typeof err, 'string', `expected error for ${rel}`);
+    assert.match(err, pat, `unexpected error for ${rel}: ${err}`);
+    assert.doesNotMatch(err, /[\r\n]/);
+    assert.ok(err.length <= 180);
+  }
+
+  // Missing python3 skips xml/toml/yaml silently without blocking
+  assert.equal(await checkSyntax(join(root, 'bad.xml'), '<root>', undefined, { bins: { python3: 'no-py-xyz' } }), null);
+  assert.equal(await checkSyntax(join(root, 'bad.toml'), 'a = [', undefined, { bins: { python3: 'no-py-xyz' } }), null);
+  assert.equal(await checkSyntax(join(root, 'bad.yaml'), 'a: [', undefined, { bins: { python3: 'no-py-xyz' } }), null);
+});
+
+test('checkSyntax accepts multi-document YAML (---) via safe_load_all and reports errors in later docs', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'wse-verify-multiyaml-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const validMulti = '---\napiVersion: v1\nkind: ConfigMap\n---\napiVersion: v1\nkind: Secret\n';
+  for (const rel of ['multi.yaml', 'multi.yml']) {
+    const p = join(root, rel);
+    await writeFile(p, validMulti, 'utf8');
+    assert.equal(await checkSyntax(p, validMulti), null, `expected ${rel} to pass`);
+  }
+
+  const badMulti = '---\napiVersion: v1\n---\nbad: [1, 2\nother: 3\n';
+  const badPath = join(root, 'bad-multi.yaml');
+  await writeFile(badPath, badMulti, 'utf8');
+  const err = await checkSyntax(badPath, badMulti);
+  assert.equal(typeof err, 'string');
+  assert.match(err, /^L\d+:\d+\s+/);
+});

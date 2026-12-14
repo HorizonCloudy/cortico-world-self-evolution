@@ -1,0 +1,217 @@
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { appendFile, mkdir, open, readFile, rename, rm, stat, unlink } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const pathLocks = new Map();
+const CRITICAL_RE = /(?:^|\/)(?:deployment[^/]*\/(?:config\.json|\.env(?:\.[^/]+)?)|providers\/[^/]+\/\.env(?:\.[^/]+)?|systemd\/(?:[^/]+\/)*[^/]+\.(?:service|timer|socket))$/i;
+
+const expandHome = raw => (raw === '~' ? homedir() : raw.startsWith('~/') || raw.startsWith('~\\') ? join(homedir(), raw.slice(2)) : raw);
+const sha256 = buf => createHash('sha256').update(buf).digest('hex');
+const journalPath = stateDir => join(resolvePath(process.cwd(), stateDir), 'preimage', 'journal.jsonl');
+const blobPath = (stateDir, hash) => join(resolvePath(process.cwd(), stateDir), 'preimage', 'blobs', hash);
+
+/** Resolve rawPath against rootDir with ~ expansion (no policy or symlink fences). */
+export function resolvePath(rootDir, rawPath) {
+  if (typeof rawPath !== 'string' || !rawPath.trim()) throw new TypeError('path is required');
+  const p = expandHome(rawPath.trim());
+  if (isAbsolute(p)) return resolve(p);
+  const base = typeof rootDir === 'string' && rootDir.trim() ? expandHome(rootDir.trim()) : process.cwd();
+  return resolve(base, p);
+}
+
+/** Serialize async operations targeting the same resolved file path. */
+export async function withPathLock(targetPath, fn) {
+  const key = resolve(String(targetPath));
+  const next = (pathLocks.get(key) ?? Promise.resolve()).then(() => fn());
+  const settled = next.catch(() => {});
+  pathLocks.set(key, settled);
+  try { return await next; }
+  finally { if (pathLocks.get(key) === settled) pathLocks.delete(key); }
+}
+
+export function statVersion(st) {
+  if (!st) return null;
+  return `${st.size}:${st.mtimeNs ?? Math.trunc(st.mtimeMs * 1e6)}:${st.ino}`;
+}
+
+export async function statFile(targetPath) {
+  try { return await stat(targetPath, { bigint: true }); }
+  catch (err) { if (err?.code === 'ENOENT') return null; throw err; }
+}
+
+/** Flag critical config/unit paths for non-blocking backup notices in tool receipts. */
+export const isCriticalPath = targetPath => CRITICAL_RE.test(String(targetPath ?? '').replace(/\\/g, '/'));
+
+async function writeBlobIfMissing(stateDir, hash, buf) {
+  const dest = blobPath(stateDir, hash);
+  await mkdir(dirname(dest), { recursive: true });
+  try {
+    const h = await open(dest, 'wx', 0o600);
+    try { await h.writeFile(buf); } finally { await h.close(); }
+  } catch (err) { if (err?.code !== 'EEXIST') throw err; }
+}
+
+async function snapshotTarget(targetPath, existingStat) {
+  const st = existingStat === undefined ? await statFile(targetPath) : existingStat;
+  if (!st) return { existed: false, bytes: null, hash: null, size: 0, mode: null };
+  const bytes = await readFile(targetPath);
+  return { existed: true, bytes, hash: sha256(bytes), size: bytes.byteLength, mode: Number(st.mode & 0o7777n) };
+}
+
+function makeEntry(targetPath, op, prev, nextBuf) {
+  return {
+    id: `${Date.now().toString(36)}-${randomUUID().slice(0, 6)}`,
+    ts: new Date().toISOString(),
+    path: resolve(targetPath),
+    op,
+    prevHash: prev.hash,
+    prevSize: prev.size,
+    prevMode: prev.mode,
+    existed: prev.existed,
+    newHash: nextBuf ? sha256(nextBuf) : null,
+    newSize: nextBuf ? nextBuf.byteLength : 0,
+  };
+}
+
+async function appendJournal(stateDir, entry) {
+  const jPath = journalPath(stateDir);
+  await mkdir(dirname(jPath), { recursive: true });
+  await appendFile(jPath, JSON.stringify(entry) + '\n', 'utf8');
+  return entry;
+}
+
+/** Save preimage blob (if file exists) and append an entry to <stateDir>/preimage/journal.jsonl. */
+export async function recordPreimage(stateDir, targetPath, newBytes, opOrOpts = 'write') {
+  const op = typeof opOrOpts === 'string' ? opOrOpts : (opOrOpts?.op ?? 'write');
+  const prev = await snapshotTarget(targetPath);
+  if (prev.existed) await writeBlobIfMissing(stateDir, prev.hash, prev.bytes);
+  const nextBuf = newBytes == null ? null : (Buffer.isBuffer(newBytes) ? newBytes : Buffer.from(newBytes));
+  return appendJournal(stateDir, makeEntry(targetPath, op, prev, nextBuf));
+}
+
+function assertExpectedStat(targetPath, expectedStat, curStat) {
+  if (expectedStat === undefined) return;
+  const exp = typeof expectedStat === 'string' ? expectedStat : statVersion(expectedStat);
+  const act = statVersion(curStat);
+  if (exp !== act) throw new Error(`WORKSPACE_CONFLICT: ${targetPath} changed (expected=${exp}, actual=${act})`);
+}
+
+/** Atomically replace targetPath via same-dir temp file + rename, verifying expectedStat before overwrite. */
+export async function atomicReplace(targetPath, bytes, { expectedStat, mode, stateDir, op = 'write', signal } = {}) {
+  signal?.throwIfAborted();
+  const absPath = resolve(targetPath);
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
+  const pre = await statFile(absPath);
+  assertExpectedStat(absPath, expectedStat, pre);
+
+  const dir = dirname(absPath);
+  await mkdir(dir, { recursive: true });
+  const temp = join(dir, `.wse-${randomUUID().slice(0, 8)}.tmp`);
+  const targetMode = mode !== undefined ? mode : (pre ? Number(pre.mode & 0o7777n) : 0o644);
+  const handle = await open(temp, 'wx', 0o600);
+  try {
+    try {
+      await handle.writeFile(buf, { signal });
+      if (process.platform !== 'win32') await handle.chmod(targetMode);
+      await handle.sync();
+    } finally { await handle.close(); }
+
+    signal?.throwIfAborted();
+    const cur = await statFile(absPath);
+    assertExpectedStat(absPath, expectedStat, cur);
+    const prev = stateDir ? await snapshotTarget(absPath, cur) : null;
+    if (prev?.existed) await writeBlobIfMissing(stateDir, prev.hash, prev.bytes);
+    await rename(temp, absPath);
+    const afterStat = await statFile(absPath);
+    const preimage = stateDir ? await appendJournal(stateDir, makeEntry(absPath, op, prev, buf)) : undefined;
+    return { path: absPath, stat: afterStat, version: statVersion(afterStat), preimage };
+  } catch (err) {
+    await unlink(temp).catch(() => {});
+    throw err;
+  }
+}
+
+/** Read all preimage journal entries in chronological order. */
+export async function readJournal(stateDir) {
+  let raw;
+  try { raw = await readFile(journalPath(stateDir), 'utf8'); }
+  catch (err) { if (err?.code === 'ENOENT') return []; throw err; }
+  const entries = [];
+  for (const line of raw.split('\n')) {
+    const s = line.trim();
+    if (!s) continue;
+    try { entries.push(JSON.parse(s)); } catch { /* ignore truncated tail line */ }
+  }
+  return entries;
+}
+
+/** List recent preimage journal entries (newest first). */
+export async function listChanges(stateDir, { limit = 20, path: filterPath } = {}) {
+  const entries = await readJournal(stateDir);
+  const target = filterPath ? resolvePath(process.cwd(), filterPath) : null;
+  return (target ? entries.filter(e => e.path === target) : entries).reverse().slice(0, Math.max(0, limit));
+}
+
+async function resolveJournalEntry(stateDir, targetOrId) {
+  if (typeof targetOrId !== 'string' || !targetOrId.trim()) throw new TypeError('targetOrId is required');
+  const entries = await readJournal(stateDir);
+  const byId = entries.findLast(e => e.id === targetOrId);
+  if (byId) return byId;
+  const target = resolvePath(process.cwd(), targetOrId);
+  const byPath = entries.findLast(e => e.path === target || e.path === targetOrId);
+  if (!byPath) throw new Error(`WSE_PREIMAGE_NOT_FOUND: ${targetOrId}`);
+  return byPath;
+}
+
+/** Restore a file to its recorded preimage while appending a reversible undo journal entry. */
+export async function restorePreimage(stateDir, targetOrId) {
+  const entry = await resolveJournalEntry(stateDir, targetOrId);
+  return withPathLock(entry.path, async () => {
+    if (entry.existed) {
+      let prevBytes;
+      try { prevBytes = await readFile(blobPath(stateDir, entry.prevHash)); }
+      catch (err) { throw new Error(`WSE_PREIMAGE_BLOB_MISSING: ${entry.prevHash}`, { cause: err }); }
+      const res = await atomicReplace(entry.path, prevBytes, { mode: entry.prevMode ?? undefined, stateDir, op: 'undo' });
+      return { action: 'restored', path: entry.path, entry, undoEntry: res.preimage };
+    }
+    const cur = await snapshotTarget(entry.path);
+    if (cur.existed) await writeBlobIfMissing(stateDir, cur.hash, cur.bytes);
+    await rm(entry.path, { force: true });
+    const undoEntry = await appendJournal(stateDir, makeEntry(entry.path, 'undo', cur, null));
+    return { action: 'removed', path: entry.path, entry, undoEntry };
+  });
+}
+
+function fallbackLineDiff(oldText, newText, oldLabel, newLabel) {
+  const a = oldText ? oldText.split('\n') : [];
+  const b = newText ? newText.split('\n') : [];
+  return [`--- ${oldLabel}`, `+++ ${newLabel}`, `@@ -1,${a.length} +1,${b.length} @@`,
+    ...a.map(l => `-${l}`), ...b.map(l => `+${l}`), ''].join('\n');
+}
+
+/** Diff a recorded preimage against the current on-disk file (unified diff). */
+export async function diffPreimage(stateDir, targetOrId) {
+  const entry = await resolveJournalEntry(stateDir, targetOrId);
+  const preFile = entry.existed ? blobPath(stateDir, entry.prevHash) : '/dev/null';
+  const preBuf = entry.existed ? await readFile(preFile) : Buffer.alloc(0);
+  const curStat = await statFile(entry.path);
+  const curBuf = curStat ? await readFile(entry.path) : Buffer.alloc(0);
+  if (preBuf.equals(curBuf) && entry.existed === Boolean(curStat)) return '';
+  if (preBuf.includes(0) || curBuf.includes(0)) {
+    return `[binary differs: preimage=${preBuf.length}B vs current=${curStat ? curBuf.length + 'B' : 'missing'}]\n`;
+  }
+  const preLabel = `preimage/${entry.id}${entry.existed ? '' : ' (absent)'}`;
+  const curLabel = `current/${basename(entry.path)}${curStat ? '' : ' (deleted)'}`;
+  try {
+    await execFileAsync('diff', ['-u', '-L', preLabel, '-L', curLabel, preFile, curStat ? entry.path : '/dev/null'], { maxBuffer: 4 * 1024 * 1024 });
+    return '';
+  } catch (err) {
+    if (err?.code === 1) return String(err.stdout ?? '');
+    if (err?.code === 'ENOENT') return fallbackLineDiff(preBuf.toString('utf8'), curBuf.toString('utf8'), preLabel, curLabel);
+    throw err;
+  }
+}

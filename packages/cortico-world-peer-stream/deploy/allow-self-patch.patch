@@ -1,0 +1,80 @@
+--- a/src/self-mem/src/tools.mjs
++++ b/src/self-mem/src/tools.mjs
+@@ -1,5 +1,5 @@
+ export function createSelfMemToolkit(mem, {
+-  agentId = 'main', getSourceContext = () => ({ excludeAgent: agentId }),
++  agentId = 'main', getSourceContext = () => ({ excludeAgent: agentId }), allowSelfPatch = true,
+ } = {}) {
+   void getSourceContext;
+   const declarations = [
+@@ -10,9 +10,10 @@
+     { name: 'mem_read', call: (args) => mem.readRef(args?.ref) },
+   ];
+ 
+-  const byName = new Map(declarations.map((t) => [t.name, t]));
++  const exposed = allowSelfPatch ? declarations : declarations.filter((t) => t.name !== 'self_memory_patch');
++  const byName = new Map(exposed.map((t) => [t.name, t]));
+   return {
+-    declarations,
++    declarations: exposed,
+     async call(name, args = {}) {
+       const tool = byName.get(name);
+       if (!tool) throw Object.assign(new Error(`Unknown memory tool: ${name}`), { code: 'UNKNOWN_TOOL' });
+--- a/src/self-mem/src/persona-bot.mjs
++++ b/src/self-mem/src/persona-bot.mjs
+@@ -11,7 +11,7 @@
+ }
+ 
+ export class SelfMemPersona {
+-  constructor(loaded, worlds = [], { mem = null, extraTools = [], extraSessions = [], promptPanelFactory = null } = {}) {
++  constructor(loaded, worlds = [], { mem = null, extraTools = [], extraSessions = [], promptPanelFactory = null, allowSelfPatch = true } = {}) {
+     if (!Array.isArray(extraSessions)) throw new TypeError('extraSessions must be an array');
+     const sessionIds = new Set([MAIN]);
+     for (const session of extraSessions) {
+@@ -21,6 +21,7 @@
+     normalizeMemoryGuidance(cfg.memoryGuidance);
+     this.config = cfg;
+     this.agentId = cfg.agentId || cfg.botId || 'cortico-main';
++    this.allowSelfPatch = allowSelfPatch !== false && cfg.allowSelfPatch !== false;
+     this.memoryDir = resolve(loaded.memoryDir || join(loaded.dataDir, 'self-mem'));
+     this.facet = { tools: mem?.tools ?? [] };
+     void worlds;
+@@ -30,7 +31,10 @@
+   }
+ 
+   tools() {
+-    return this.facet.tools.map((decl) => ({
++    const allowed = this.allowSelfPatch
++      ? this.facet.tools
++      : this.facet.tools.filter((decl) => decl.name !== 'self_memory_patch');
++    return allowed.map((decl) => ({
+       ...decl,
+       handler: async (args, ctx) => {
+         ctx?.signal?.throwIfAborted?.();
+@@ -40,9 +44,9 @@
+   }
+ }
+ 
+-export function createSelfMemBot({ extraTools = [], extraSessions = [], mem = null, getCoreDefaults = () => ({}), promptPanelFactory = null } = {}) {
++export function createSelfMemBot({ extraTools = [], extraSessions = [], mem = null, getCoreDefaults = () => ({}), promptPanelFactory = null, allowSelfPatch = true } = {}) {
+   const toolNames = [
+-    'self_memory_patch',
++    ...(allowSelfPatch ? ['self_memory_patch'] : []),
+     'mem_ledger',
+     'mem_search',
+     'mem_read',
+@@ -57,12 +61,13 @@
+           captureReasoning: true,
+           memoryGuidance: normalizeMemoryGuidance(),
+           memoryIngress: { enabled: false, host: '127.0.0.1', port: 8895, instance: 'main', ownerId: 'local-owner' },
++          allowSelfPatch,
+           rounds: { soft: 4, hard: 8 },
+         },
+       };
+     },
+     build(loaded, worlds = []) {
+-      const persona = new SelfMemPersona(loaded, worlds, { mem, extraTools, extraSessions, promptPanelFactory });
++      const persona = new SelfMemPersona(loaded, worlds, { mem, extraTools, extraSessions, promptPanelFactory, allowSelfPatch });
+       return {
+         persona,
+         onStart: (context) => persona.start?.(context),

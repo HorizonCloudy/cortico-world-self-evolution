@@ -1,0 +1,81 @@
+{
+  "displayName": "Cortico · Worker Event Stream (peer-worker)",
+  "timezone": "Asia/Shanghai",
+  "activeProvider": "openai-compatible",
+  "web": {
+    "host": "127.0.0.1",
+    "port": 7790,
+    "allowedHosts": [
+      "localhost",
+      "127.0.0.1"
+    ]
+  },
+  "paths": {
+    "memory": "workspace",
+    "data": "data"
+  },
+  "worlds": {
+    "console": {
+      "enabled": true
+    },
+    "peer-stream": {
+      "enabled": true,
+      "host": "127.0.0.1",
+      "port": 7811,
+      "tokenSecret": "PEER_STREAM_TOKEN",
+      "callbackUrl": "http://127.0.0.1:7801/v1/messages",
+      "callbackTokenSecret": "PEER_CALLBACK_TOKEN",
+      "callbackTimeoutMs": 15000
+    },
+    "workspace": {
+      "enabled": true,
+      "root": "/path/to/workspace",
+      "jobsDir": "/path/to/worker/data/wse-state"
+    },
+    "websearch": {
+      "enabled": true,
+      "timeoutMs": 30000
+    },
+    "external-notify": {
+      "enabled": false
+    },
+    "desktop-companion": {
+      "enabled": false
+    },
+    "im-bridge": {
+      "enabled": false
+    }
+  },
+  "context": {
+    "maxTokens": 500000,
+    "keepRatio": 0.15,
+    "softRatio": 0.9,
+    "firstTurn": false
+  },
+  "loop": {
+    "softCap": 24,
+    "hardCap": 30
+  },
+  "dream": {
+    "maxRounds": 8
+  },
+  "selfMem": {
+    "agentId": "peer-worker",
+    "allowSelfPatch": false,
+    "remoteUrl": "http://127.0.0.1:8896",
+    "remoteToken": "__REPLACE_WITH_MEM_TOKEN__",
+    "seedFile": "/path/to/worker/prompts/SEED.md",
+    "captureReasoning": true,
+    "rounds": {
+      "soft": 24,
+      "hard": 30
+    },
+    "memoryGuidance": {
+      "mode": "minimal"
+    },
+    "memoryIngress": {
+      "enabled": false
+    }
+  },
+  "providerSchemaVersion": 3
+}

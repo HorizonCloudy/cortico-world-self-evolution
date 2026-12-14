@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "peerCli": "peer-cli",
+  "runsRoot": "./runs",
+  "targets": {
+    "worker-a": {
+      "type": "peer",
+      "url": "http://127.0.0.1:7811",
+      "controlUrl": "http://127.0.0.1:7790",
+      "tokenFile": "/path/to/worker-a/peer-stream.token",
+      "service": "cortico-peer-worker-a.service"
+    },
+    "worker-b": {
+      "type": "peer",
+      "url": "http://127.0.0.1:7812",
+      "controlUrl": "http://127.0.0.1:7791",
+      "tokenFile": "/path/to/worker-b/peer-stream.token",
+      "service": "cortico-peer-worker-b.service"
+    },
+    "subagent": {
+      "type": "subagent",
+      "script": "/path/to/subagent-dispatch.mjs"
+    },
+    "codex": {
+      "type": "codex",
+      "bin": "codex",
+      "authFile": "~/.codex/auth.json",
+      "sandbox": "workspace-write",
+      "defaultModel": "",
+      "proxyEnv": {}
+    }
+  }
+}

@@ -1,0 +1,313 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { parseSessionSpec, SessionManager } from '../../src/io/sessions.mjs';
+
+function makeTempDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'wse-sessions-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function isPidGone(pid) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err) {
+    return err?.code === 'ESRCH';
+  }
+}
+
+test('parseSessionSpec normalizes aliases, named sessions, custom bash fallback, and rejects invalid specs', () => {
+  assert.deepEqual(parseSessionSpec('bash'), { lang: 'bash', name: 'bash', key: 'bash' });
+  assert.deepEqual(parseSessionSpec('sh'), { lang: 'bash', name: 'bash', key: 'bash' });
+  assert.deepEqual(parseSessionSpec('py'), { lang: 'python', name: 'python', key: 'python' });
+  assert.deepEqual(parseSessionSpec('python3'), { lang: 'python', name: 'python', key: 'python' });
+  assert.deepEqual(parseSessionSpec('js'), { lang: 'node', name: 'node', key: 'node' });
+  assert.deepEqual(parseSessionSpec('python:analysis'), { lang: 'python', name: 'analysis', key: 'python:analysis' });
+  assert.deepEqual(parseSessionSpec('py:analysis'), { lang: 'python', name: 'analysis', key: 'python:analysis' });
+  assert.deepEqual(parseSessionSpec('node:repl'), { lang: 'node', name: 'repl', key: 'node:repl' });
+  assert.deepEqual(parseSessionSpec('dev'), { lang: 'bash', name: 'dev', key: 'bash:dev' });
+
+  for (const bad of ['', '   ', 'ruby:app', 'python:', ':name', 'a:b:c', 'has space', 'a/b', '.', '..', 'bad\0']) {
+    assert.throws(() => parseSessionSpec(bad), TypeError, `expected TypeError for ${JSON.stringify(bad)}`);
+  }
+});
+
+test('bash session persists env/cwd, merges stdout+stderr, isolates exit codes, and recovers from exit/crash', async t => {
+  const dir = makeTempDir(t);
+  const workA = join(dir, 'workA');
+  const workB = join(dir, 'workB');
+  await mkdir(workA, { recursive: true });
+  await mkdir(workB, { recursive: true });
+  const sm = new SessionManager({ stateDir: join(dir, 'state') });
+  t.after(() => sm.dispose());
+
+  const r1 = await sm.run({
+    session: 'bash',
+    cwd: workA,
+    env: { INIT_ENV: 'from-init' },
+    script: 'export MY_VAR=alpha\ncd ../workB\nprintf "no-nl"',
+    loginShell: false,
+  });
+  assert.equal(r1.code, 0);
+  assert.equal(await readFile(r1.logPath, 'utf8'), 'no-nl');
+
+  // Subsequent call ignores new cwd/env, preserves cd/export, and handles UTF-8 + stderr + non-zero exit
+  const r2 = await sm.run({
+    session: 'bash',
+    cwd: workA,
+    env: { INIT_ENV: 'should-be-ignored' },
+    script: 'export LC_ALL=C\necho "$MY_VAR|$INIT_ENV|$(pwd)|中文🚀"\necho "ERR_LINE" >&2\nfalse',
+  });
+  assert.equal(r2.code, 1);
+  const out2 = await readFile(r2.logPath, 'utf8');
+  assert.match(out2, /alpha\|from-init\|.*\/workB\|中文🚀/);
+  assert.match(out2, /ERR_LINE/);
+
+  // Syntax error inside eval does not kill bash session and returns exit code 2
+  const r3 = await sm.run({ session: 'bash', script: 'if true; then' });
+  assert.equal(r3.code, 2);
+
+  // Bash variables & env stay clean without __wse_* leakage
+  const r4 = await sm.run({ session: 'bash', script: 'echo "STILL=$MY_VAR"; set | grep -E "^__wse_" || echo CLEAN_VARS' });
+  assert.equal(r4.code, 0);
+  const out4 = await readFile(r4.logPath, 'utf8');
+  assert.match(out4, /STILL=alpha/);
+  assert.match(out4, /CLEAN_VARS/);
+
+  // Explicit exit terminates session process; next call cleanly recreates a fresh session
+  const rExit = await sm.run({ session: 'bash', script: 'echo BYE_BASH; exit 7' });
+  assert.equal(rExit.code, 7);
+  assert.match(await readFile(rExit.logPath, 'utf8'), /BYE_BASH/);
+
+  const rReborn = await sm.run({ session: 'bash', cwd: workA, script: 'echo "AFTER=${MY_VAR:-unset}|$(pwd)"' });
+  assert.equal(rReborn.code, 0);
+  assert.match(await readFile(rReborn.logPath, 'utf8'), /AFTER=unset\|.*\/workA/);
+});
+
+test('python session persists imports/state, catches SystemExit & tracebacks without dying, and isolates named sessions', async t => {
+  const dir = makeTempDir(t);
+  const sm = new SessionManager({ stateDir: join(dir, 'state') });
+  t.after(() => sm.dispose());
+
+  const r1 = await sm.run({
+    session: 'python:a',
+    cwd: dir,
+    script: 'import math\ncounter = 41\ndef bump():\n    global counter\n    counter += 1\n    return counter',
+  });
+  assert.equal(r1.code, 0);
+
+  const r2 = await sm.run({ session: 'py:a', script: 'print(f"A={bump()}|pi={math.pi:.2f}")' });
+  assert.equal(r2.code, 0);
+  assert.equal((await readFile(r2.logPath, 'utf8')).trim(), 'A=42|pi=3.14');
+
+  // Named session python:b is completely isolated from python:a
+  const rb = await sm.run({ session: 'python:b', cwd: dir, script: 'counter = 900\nprint("B=" + str(counter))' });
+  assert.equal(rb.code, 0);
+  assert.equal((await readFile(rb.logPath, 'utf8')).trim(), 'B=900');
+
+  // Runtime exception + SyntaxError print traceback, return code 1, and keep state alive
+  const rErr = await sm.run({ session: 'python:a', script: 'raise ValueError("boom_py")' });
+  assert.equal(rErr.code, 1);
+  assert.match(await readFile(rErr.logPath, 'utf8'), /ValueError: boom_py/);
+
+  const rSyntax = await sm.run({ session: 'python:a', script: 'def broken(:' });
+  assert.equal(rSyntax.code, 1);
+  assert.match(await readFile(rSyntax.logPath, 'utf8'), /SyntaxError/);
+
+  // SystemExit records exact code without killing session
+  const rSysExit = await sm.run({ session: 'python:a', script: 'import sys; print("BEFORE_EXIT"); sys.exit(4)' });
+  assert.equal(rSysExit.code, 4);
+  assert.match(await readFile(rSysExit.logPath, 'utf8'), /BEFORE_EXIT/);
+
+  // Non-integer SystemExit writes message to stderr and sets code=1
+  const rSysExitMsg = await sm.run({ session: 'python:a', script: 'import sys; sys.exit("custom_err")' });
+  assert.equal(rSysExitMsg.code, 1);
+  assert.match(await readFile(rSysExitMsg.logPath, 'utf8'), /custom_err/);
+
+  const rAfter = await sm.run({ session: 'python:a', script: 'print("ALIVE=" + str(counter))' });
+  assert.equal(rAfter.code, 0);
+  assert.equal((await readFile(rAfter.logPath, 'utf8')).trim(), 'ALIVE=42');
+});
+
+test('node session persists bindings/require, handles sync/async/rejections, and recovers from process.exit', async t => {
+  const dir = makeTempDir(t);
+  await writeFile(join(dir, 'helper.cjs'), 'module.exports = { tag: "REQ_OK" };\n', 'utf8');
+  const sm = new SessionManager({ stateDir: join(dir, 'state') });
+  t.after(() => sm.dispose());
+
+  const r1 = await sm.run({
+    session: 'node',
+    cwd: dir,
+    script: 'const x = 10; let y = 32; const h = require("./helper.cjs");',
+  });
+  assert.equal(r1.code, 0);
+
+  const r2 = await sm.run({
+    session: 'node',
+    script: 'console.log(`${x + y}|${h.tag}`);',
+  });
+  assert.equal(r2.code, 0);
+  assert.equal((await readFile(r2.logPath, 'utf8')).trim(), '42|REQ_OK');
+
+  // Async Promise support
+  const rAsync = await sm.run({
+    session: 'node',
+    script: '(async () => { await new Promise(r => setTimeout(r, 25)); y += 8; console.log("ASYNC=" + (x + y)); })()',
+  });
+  assert.equal(rAsync.code, 0);
+  assert.equal((await readFile(rAsync.logPath, 'utf8')).trim(), 'ASYNC=50');
+
+  // Sync error and async rejection print stack, return non-zero, and keep session alive
+  const rThrow = await sm.run({ session: 'node', script: 'throw new Error("node_sync_err");' });
+  assert.equal(rThrow.code, 1);
+  assert.match(await readFile(rThrow.logPath, 'utf8'), /Error: node_sync_err/);
+
+  const rRej = await sm.run({ session: 'node', script: 'Promise.reject(new Error("node_async_err"))' });
+  assert.equal(rRej.code, 1);
+  assert.match(await readFile(rRej.logPath, 'utf8'), /Error: node_async_err/);
+
+  const rCode = await sm.run({ session: 'node', script: 'process.exitCode = 6; console.log("STILL=" + y);' });
+  assert.equal(rCode.code, 6);
+  assert.match(await readFile(rCode.logPath, 'utf8'), /STILL=40/);
+
+  // Explicit process.exit kills node process and next call recreates fresh context
+  const rDead = await sm.run({ session: 'node', script: 'console.log("DYING"); process.exit(5);' });
+  assert.equal(rDead.code, 5);
+  assert.match(await readFile(rDead.logPath, 'utf8'), /DYING/);
+
+  const rFresh = await sm.run({ session: 'node', cwd: dir, script: 'console.log(typeof y);' });
+  assert.equal(rFresh.code, 0);
+  assert.equal((await readFile(rFresh.logPath, 'utf8')).trim(), 'undefined');
+});
+
+test('concurrent calls on the same session serialize cleanly without cross-talk', async t => {
+  const dir = makeTempDir(t);
+  const sm = new SessionManager({ stateDir: join(dir, 'state') });
+  t.after(() => sm.dispose());
+
+  const results = await Promise.all([
+    sm.run({ session: 'python', cwd: dir, script: 'import time; time.sleep(0.06); seq = [1]; print("ONE")' }),
+    sm.run({ session: 'python', cwd: dir, script: 'seq.append(2); print("TWO:" + str(seq))' }),
+    sm.run({ session: 'python', cwd: dir, script: 'seq.append(3); print("THREE:" + str(seq))' }),
+  ]);
+  assert.deepEqual(results.map(r => r.code), [0, 0, 0]);
+  assert.equal((await readFile(results[0].logPath, 'utf8')).trim(), 'ONE');
+  assert.equal((await readFile(results[1].logPath, 'utf8')).trim(), 'TWO:[1, 2]');
+  assert.equal((await readFile(results[2].logPath, 'utf8')).trim(), 'THREE:[1, 2, 3]');
+});
+
+test('concurrent queued rebuild marks rebuilt command newSession=true and keeps session tracked', async t => {
+  const dir = makeTempDir(t);
+  const dirA = join(dir, 'a');
+  const dirB = join(dir, 'b');
+  await mkdir(dirA, { recursive: true });
+  await mkdir(dirB, { recursive: true });
+  const sm = new SessionManager({ stateDir: join(dir, 'state') });
+  t.after(() => sm.dispose());
+
+  const [r1, r2, r3] = await Promise.all([
+    sm.run({ session: 'bash:reborn-q', cwd: dirA, script: 'sleep 0.04; echo FIRST; exit 4', loginShell: false }),
+    sm.run({ session: 'bash:reborn-q', cwd: dirB, script: 'export REBORN_VAR=ok; pwd', loginShell: false }),
+    sm.run({ session: 'bash:reborn-q', cwd: dirA, script: 'echo "$REBORN_VAR"', loginShell: false }),
+  ]);
+  assert.equal(r1.code, 4);
+  assert.equal(r1.newSession, true);
+  assert.equal(r2.code, 0);
+  assert.equal(r2.newSession, true);
+  assert.equal(r2.diagnostic, undefined);
+  assert.equal((await readFile(r2.logPath, 'utf8')).trim(), dirB);
+  assert.equal(r3.code, 0);
+  assert.equal(r3.newSession, false);
+  assert.match(r3.diagnostic ?? '', /passed cwd=.*\/a was ignored/);
+  assert.equal((await readFile(r3.logPath, 'utf8')).trim(), 'ok');
+
+  const r4 = await sm.run({ session: 'bash:reborn-q', script: 'echo "$REBORN_VAR:4"', loginShell: false });
+  assert.equal(r4.newSession, false);
+  assert.equal((await readFile(r4.logPath, 'utf8')).trim(), 'ok:4');
+});
+
+test('background session commands support input(), until wait, tail, timeout, maxLogBytes, cancel, and zero-residue dispose()', async t => {
+  const dir = makeTempDir(t);
+  const events = [];
+  const sm = new SessionManager({ stateDir: join(dir, 'state'), onEvent: e => events.push(e) });
+  t.after(() => sm.dispose());
+
+  // 1) Interactive Python prompt: wait expires -> background -> input() -> waiter suppresses duplicate event
+  const bg = await sm.run({
+    session: 'python:interactive',
+    cwd: dir,
+    waitSec: 0.04,
+    script: 'import time\nprint("READY_PROMPT", flush=True)\nname = input()\nprint("GREET=" + name, flush=True)\n',
+  });
+  assert.equal(bg.status, 'running');
+  assert.ok(bg.pid > 0);
+  assert.equal(sm.listSessions().length, 1);
+
+  const matched = await sm.wait(bg.id, { waitSec: 5, until: 'READY_PROMPT' });
+  assert.equal(matched.matched, true);
+  assert.equal(matched.matchedLine, 'READY_PROMPT');
+
+  const afterIn = await sm.input(bg.id, 'Alice', { waitSec: 5 });
+  assert.equal(afterIn.status, 'done');
+  assert.equal(afterIn.code, 0);
+  const tailOut = await sm.tail(bg.id, 10);
+  assert.match(tailOut.output, /GREET=Alice/);
+  assert.equal(events.length, 0);
+
+  // G4: unawaited background session command fires enriched completion event
+  const bgAuto = await sm.run({
+    session: 'python:interactive',
+    cwd: dir,
+    waitSec: 0,
+    script: 'import time\ntime.sleep(0.08)\nprint("SESS_BG_AUTO", flush=True)\n',
+  });
+  for (let i = 0; i < 40 && events.length === 0; i++) await sleep(20);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].id, bgAuto.id);
+  assert.equal(events[0].session, 'python:interactive');
+  assert.ok(events[0].logPath);
+  // 2) maxLogBytes hard cap kills session and auto-recovers next run
+  const flood = await sm.run({
+    session: 'python:interactive',
+    cwd: dir,
+    maxLogBytes: 1024,
+    timeoutMs: 5000,
+    script: 'while True:\n    print("X" * 512, flush=True)',
+  });
+  assert.equal(flood.logLimitExceeded, true);
+  assert.equal(flood.reason, 'log_limit_exceeded');
+
+  const recovered = await sm.run({ session: 'python:interactive', cwd: dir, script: 'print("RECOVERED")' });
+  assert.equal(recovered.code, 0);
+  assert.equal((await readFile(recovered.logPath, 'utf8')).trim(), 'RECOVERED');
+
+  // 3) Timeout kills hung session and cleans up
+  const timedOut = await sm.run({ session: 'node', cwd: dir, timeoutMs: 80, script: 'new Promise(() => {})' });
+  assert.equal(timedOut.reason, 'timeout');
+  assert.equal(timedOut.signal, 'SIGKILL');
+
+  // 4) Spawn sessions across all 3 languages (including a bash child process) and verify zero residual processes after dispose()
+  const bashBg = await sm.run({ session: 'bash:bg', cwd: dir, waitSec: 0, script: 'sleep 30', loginShell: false });
+  await sm.run({ session: 'node:keep', cwd: dir, script: 'globalThis.z = 1;' });
+  const pids = sm.listSessions().map(s => s.pid);
+  assert.ok(pids.includes(bashBg.pid));
+  assert.ok(pids.length >= 3);
+
+  await sm.dispose();
+  await sleep(30);
+
+  for (const pid of pids) {
+    assert.equal(isPidGone(pid), true, `expected pid ${pid} to be gone after dispose()`);
+  }
+  // Double-check via ps that no child/zombie process (other than ps itself) remains under this process
+  const psLines = execFileSync('ps', ['-o', 'pid=,stat=,comm=', '--ppid', String(process.pid)], { encoding: 'utf8' })
+    .split('\n').map(l => l.trim()).filter(l => l && !/\bps$/.test(l));
+  assert.deepEqual(psLines, [], `expected zero residual child/zombie processes, found: ${psLines.join('; ')}`);
+});

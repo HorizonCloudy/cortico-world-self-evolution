@@ -1,0 +1,68 @@
+{
+  "name": "cortico-world-peer-stream",
+  "version": "0.2.4",
+  "type": "module",
+  "description": "Zero-dependency Cortico World API 6 bridge for an independent worker event stream receiving dispatch/steer/cancel directives over loopback HTTP and reporting structured progress back to the main brain.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rtmhjx/cortico-world-self-evolution.git",
+    "directory": "packages/cortico-world-peer-stream"
+  },
+  "main": "./src/world.mjs",
+  "exports": "./src/world.mjs",
+  "bin": {
+    "peer-cli": "./src/peer-cli.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "os": [
+    "linux",
+    "win32",
+    "darwin"
+  ],
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "peer-stream",
+    "worker-stream",
+    "multi-stream"
+  ],
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "Peer Stream",
+    "describe": "describe.json",
+    "tags": [
+      "apps",
+      "internal-state"
+    ],
+    "locales": {
+      "zh": {
+        "displayName": "Peer Stream",
+        "description": "面向主脑的独立副事件流回环桥：接收主脑派单（dispatch）、中途插话纠偏（steer）与取消（cancel）唤醒，并提供唯一向主脑回报进度的 peer_report 工具。"
+      },
+      "en": {
+        "displayName": "Peer Stream",
+        "description": "Loopback bridge for an independent worker event stream: receives main-brain dispatch/steer/cancel directives and exposes peer_report to report structured status back."
+      }
+    }
+  },
+  "files": [
+    "src",
+    "deploy",
+    "ENV_PROMPT.md",
+    "describe.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT",
+  "author": "rtmhjx (https://github.com/rtmhjx)",
+  "homepage": "https://github.com/rtmhjx/cortico-world-self-evolution#readme",
+  "bugs": {
+    "url": "https://github.com/rtmhjx/cortico-world-self-evolution/issues"
+  }
+}

@@ -1,0 +1,1228 @@
+#!/usr/bin/env python3
+"""dispatch — Unified delegation contract CLI & append-only episode telemetry logger.
+
+Wraps peer-cli (Cortico peer-stream workers), custom subagent adapters, and local
+codex CLI with preflight health checks, LLM probe circuit-breaking, and append-only
+episode telemetry in episodes.jsonl.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+TOOLKIT_ROOT = Path(__file__).resolve().parent.parent.parent
+KIT_ROOT = Path(os.environ.get("KIT_HOME") or Path(__file__).resolve().parent.parent)
+DEFAULT_DATA_DIR = Path(
+    os.environ.get("EVO_DATA_DIR") or (Path.home() / ".local" / "share" / "cortico-self-evo")
+)
+DEFAULT_TARGETS_FILE = Path(
+    os.environ.get("DISPATCH_TARGETS_FILE") or (KIT_ROOT / "dispatch-targets.json")
+)
+DEFAULT_EPISODES_FILE = Path(os.environ.get("EVO_EPISODES") or (DEFAULT_DATA_DIR / "episodes.jsonl"))
+DEFAULT_RUNS_ROOT = Path(os.environ.get("DISPATCH_RUNS_ROOT") or (DEFAULT_DATA_DIR / "runs"))
+DEFAULT_PEER_CLI = os.environ.get("PEER_CLI_BIN") or "peer-cli"
+DEFAULT_CODEX_BIN = os.environ.get("CODEX_BIN") or "codex"
+DEFAULT_CODEX_AUTH_FILE = "~/.codex/auth.json"
+PROXY_ENV_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "NO_PROXY", "no_proxy")
+
+KV_RE = re.compile(r"([A-Za-z0-9_]+)=([^\s]+)")
+
+
+def now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def parse_ts(raw: Any) -> dt.datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed
+    except ValueError:
+        return None
+
+
+def resolve_executable(bin_spec: str) -> str | None:
+    if not bin_spec:
+        return None
+    if os.path.sep in bin_spec:
+        return bin_spec if (os.path.isfile(bin_spec) and os.access(bin_spec, os.X_OK)) else None
+    return shutil.which(bin_spec)
+
+
+def load_targets(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Targets config not found: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("targets"), dict):
+        raise ValueError(f"Invalid targets config: {path}")
+    return data
+
+
+def load_episodes(episodes_path: Path) -> list[dict[str, Any]]:
+    if not episodes_path.is_file():
+        return []
+    events: list[dict[str, Any]] = []
+    with episodes_path.open("r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                events.append(obj)
+    return events
+
+
+def append_episode_event(episodes_path: Path, event: dict[str, Any]) -> None:
+    episodes_path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with episodes_path.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+
+
+def parse_compact_status(text: str) -> dict[str, Any]:
+    raw = text.strip()
+    fields = dict(KV_RE.findall(raw))
+    status = fields.get("status", "unknown")
+    task = fields.get("task", "idle")
+    epoch_raw = fields.get("epoch")
+    epoch: int | None = None
+    if epoch_raw and epoch_raw.isdigit():
+        epoch = int(epoch_raw)
+    return {
+        "idle": status == "idle" or task == "idle",
+        "taskId": None if task in ("idle", "(idle)", "-") else task,
+        "status": status,
+        "phase": fields.get("phase", "-"),
+        "hop": fields.get("hop", "-"),
+        "epoch": epoch,
+        "unreadSteers": int(fields["unreadSteers"]) if fields.get("unreadSteers", "").isdigit() else 0,
+        "round": int(fields["round"]) if fields.get("round", "").isdigit() else None,
+        "phaseAge": fields.get("phaseAge", "-"),
+        "raw": raw,
+    }
+
+
+def query_peer_status(peer_cli: str, target_cfg: dict[str, Any]) -> dict[str, Any]:
+    cmd = [
+        peer_cli,
+        "status",
+        "--compact",
+        "--url",
+        str(target_cfg["url"]),
+        "--token-file",
+        str(target_cfg["tokenFile"]),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+    if res.returncode != 0:
+        return {
+            "ok": False,
+            "error": (res.stderr or res.stdout).strip() or f"exit={res.returncode}",
+            "idle": False,
+        }
+    parsed = parse_compact_status(res.stdout)
+    parsed["ok"] = True
+    return parsed
+
+
+def _http_json(
+    url: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    timeout: float = 5.0,
+) -> tuple[bool, int | None, Any, str | None]:
+    headers: dict[str, str] = {"Accept": "application/json"}
+    data: bytes | None = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = getattr(resp, "status", 200)
+            try:
+                parsed = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError as err:
+                return False, status, None, f"invalid JSON from {url}: {err}"
+            return True, status, parsed, None
+    except urllib.error.HTTPError as err:
+        err_body = ""
+        try:
+            err_body = err.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            pass
+        detail = f"HTTP {err.code}" + (f": {err_body[:200]}" if err_body else "")
+        parsed = None
+        if err_body.startswith("{"):
+            try:
+                parsed = json.loads(err_body)
+            except json.JSONDecodeError:
+                parsed = None
+        return False, err.code, parsed, detail
+    except Exception as err:
+        return False, None, None, str(err)
+
+
+def query_control_status(control_url: str, timeout: float = 5.0) -> dict[str, Any]:
+    url = control_url.rstrip("/") + "/api/status"
+    ok, http_status, data, err = _http_json(url, method="GET", timeout=timeout)
+    if not ok or not isinstance(data, dict):
+        return {
+            "ok": False,
+            "url": url,
+            "httpStatus": http_status,
+            "ready": False,
+            "loopRunning": False,
+            "loopPaused": False,
+            "provider": None,
+            "model": None,
+            "phaseState": None,
+            "lastError": None,
+            "error": err or "unexpected status payload",
+        }
+    mc = data.get("modelConnection") if isinstance(data.get("modelConnection"), dict) else {}
+    loop = data.get("loop") if isinstance(data.get("loop"), dict) else {}
+    phase = loop.get("phase") if isinstance(loop.get("phase"), dict) else {}
+    return {
+        "ok": True,
+        "url": url,
+        "httpStatus": http_status,
+        "ready": bool(mc.get("ready")),
+        "provider": mc.get("name"),
+        "model": mc.get("model"),
+        "loopRunning": bool(loop.get("running", True)),
+        "loopPaused": bool(loop.get("paused", False)),
+        "phaseState": phase.get("state"),
+        "lastError": data.get("lastError"),
+        "uptimeSec": data.get("uptimeSec"),
+    }
+
+
+def probe_control_llm(control_url: str, provider_name: str, timeout: float = 25.0) -> dict[str, Any]:
+    base = control_url.rstrip("/")
+    pname = provider_name
+    if not pname:
+        ok_p, _, pdata, perr = _http_json(f"{base}/api/providers", method="GET", timeout=min(5.0, timeout))
+        if ok_p and isinstance(pdata, dict) and pdata.get("active"):
+            pname = str(pdata["active"])
+        else:
+            return {
+                "ok": False,
+                "provider": None,
+                "error": perr or "unable to resolve active provider for LLM probe",
+            }
+    url = f"{base}/api/providers/{urllib.parse.quote(pname, safe='')}/test"
+    ok, http_status, data, err = _http_json(url, method="POST", body={}, timeout=timeout)
+    if not ok:
+        msg = err or "probe request failed"
+        if isinstance(data, dict) and data.get("error"):
+            msg = str(data.get("error"))
+        return {
+            "ok": False,
+            "url": url,
+            "provider": pname,
+            "httpStatus": http_status,
+            "error": msg,
+            "hint": data.get("hint") if isinstance(data, dict) else None,
+        }
+    if not isinstance(data, dict):
+        return {
+            "ok": False,
+            "url": url,
+            "provider": pname,
+            "httpStatus": http_status,
+            "error": "unexpected probe response payload",
+        }
+    probe_ok = bool(data.get("ok"))
+    return {
+        "ok": probe_ok,
+        "url": url,
+        "provider": pname,
+        "httpStatus": http_status,
+        "status": data.get("status"),
+        "elapsedMs": data.get("elapsedMs"),
+        "model": data.get("model"),
+        "error": None if probe_ok else (data.get("error") or f"provider test returned ok=false (status={data.get('status')})"),
+        "hint": data.get("hint"),
+    }
+
+
+def run_peer_preflight(
+    target_name: str,
+    peer_cli: str,
+    tcfg: dict[str, Any],
+    all_targets: dict[str, Any],
+    probe_llm: bool = False,
+    probe_timeout: float = 25.0,
+) -> dict[str, Any]:
+    fallbacks = [
+        k for k, v in all_targets.items()
+        if k != target_name and isinstance(v, dict) and v.get("type") == "peer"
+    ]
+    fb_hint = f"可考虑改派备用流: {'/'.join(fallbacks)}" if fallbacks else "请检查目标服务状态"
+
+    peer_st = query_peer_status(peer_cli, tcfg)
+    if not peer_st.get("ok"):
+        return {
+            "ok": False,
+            "reason": "peer_unreachable",
+            "message": f"preflight 拒绝：目标 {target_name} peer 通道不可达 ({peer_st.get('error')})；{fb_hint}",
+            "fallbackTargets": fallbacks,
+            "peerStatus": peer_st,
+            "controlStatus": None,
+            "llmProbe": None,
+        }
+    if not peer_st.get("idle"):
+        return {
+            "ok": False,
+            "reason": "peer_busy",
+            "message": (
+                f"preflight 拒绝：目标 {target_name} 当前 BUSY({peer_st.get('status')}) "
+                f"task={peer_st.get('taskId')} epoch={peer_st.get('epoch')} "
+                f"phase={peer_st.get('phase')} phaseAge={peer_st.get('phaseAge')}；"
+                f"{fb_hint}，或先执行 dispatch cancel（如确需强制覆盖可加 --no-preflight）"
+            ),
+            "fallbackTargets": fallbacks,
+            "peerStatus": peer_st,
+            "controlStatus": None,
+            "llmProbe": None,
+        }
+
+    control_url = str(tcfg.get("controlUrl") or "").strip()
+    cp_st: dict[str, Any] | None = None
+    if control_url:
+        cp_st = query_control_status(control_url, timeout=5.0)
+        if not cp_st.get("ok"):
+            return {
+                "ok": False,
+                "reason": "control_unreachable",
+                "message": f"preflight 拒绝：目标 {target_name} 控制面 {control_url}/api/status 不可达 ({cp_st.get('error')})；{fb_hint}",
+                "fallbackTargets": fallbacks,
+                "peerStatus": peer_st,
+                "controlStatus": cp_st,
+                "llmProbe": None,
+            }
+        if not cp_st.get("ready"):
+            return {
+                "ok": False,
+                "reason": "model_not_ready",
+                "message": (
+                    f"preflight 拒绝：目标 {target_name} 控制面 modelConnection.ready=false "
+                    f"(provider={cp_st.get('provider')}, model={cp_st.get('model')})；{fb_hint}"
+                ),
+                "fallbackTargets": fallbacks,
+                "peerStatus": peer_st,
+                "controlStatus": cp_st,
+                "llmProbe": None,
+            }
+        if not cp_st.get("loopRunning") or cp_st.get("loopPaused"):
+            return {
+                "ok": False,
+                "reason": "loop_not_ready",
+                "message": (
+                    f"preflight 拒绝：目标 {target_name} 主循环未就绪 "
+                    f"(running={cp_st.get('loopRunning')}, paused={cp_st.get('loopPaused')})；{fb_hint}"
+                ),
+                "fallbackTargets": fallbacks,
+                "peerStatus": peer_st,
+                "controlStatus": cp_st,
+                "llmProbe": None,
+            }
+
+    llm_st: dict[str, Any] | None = None
+    if probe_llm:
+        if not control_url:
+            return {
+                "ok": False,
+                "reason": "probe_llm_no_control_url",
+                "message": f"preflight 拒绝：目标 {target_name} 未配置 controlUrl，无法执行 --probe-llm",
+                "fallbackTargets": fallbacks,
+                "peerStatus": peer_st,
+                "controlStatus": cp_st,
+                "llmProbe": None,
+            }
+        active_provider = str((cp_st or {}).get("provider") or "")
+        llm_st = probe_control_llm(control_url, active_provider, timeout=probe_timeout)
+        if not llm_st.get("ok"):
+            return {
+                "ok": False,
+                "reason": "llm_probe_failed",
+                "message": (
+                    f"preflight 熔断：目标 {target_name} 上游 LLM 探活失败 "
+                    f"(provider={llm_st.get('provider')}, error={llm_st.get('error')})；{fb_hint}"
+                ),
+                "fallbackTargets": fallbacks,
+                "peerStatus": peer_st,
+                "controlStatus": cp_st,
+                "llmProbe": llm_st,
+            }
+
+    return {
+        "ok": True,
+        "reason": "ready",
+        "message": f"preflight passed for {target_name}",
+        "fallbackTargets": fallbacks,
+        "peerStatus": peer_st,
+        "controlStatus": cp_st,
+        "llmProbe": llm_st,
+    }
+
+
+def query_codex_status(target_cfg: dict[str, Any]) -> dict[str, Any]:
+    raw_bin = str(target_cfg.get("bin") or DEFAULT_CODEX_BIN)
+    codex_bin = resolve_executable(raw_bin)
+    auth_raw = str(target_cfg.get("authFile") or DEFAULT_CODEX_AUTH_FILE)
+    auth_path = Path(os.path.expanduser(auth_raw))
+    auth_exists = False
+    try:
+        auth_exists = auth_path.is_file() and auth_path.stat().st_size > 0
+    except OSError:
+        auth_exists = False
+
+    if not codex_bin:
+        return {
+            "ok": False,
+            "type": "codex",
+            "available": False,
+            "bin": raw_bin,
+            "version": None,
+            "loggedIn": auth_exists,
+            "authFileExists": auth_exists,
+            "authFile": str(auth_path),
+            "idle": False,
+            "status": "unavailable",
+            "error": f"codex binary not found or not executable: {raw_bin}",
+        }
+
+    try:
+        res = subprocess.run([codex_bin, "--version"], capture_output=True, text=True, timeout=10)
+    except Exception as err:
+        return {
+            "ok": False,
+            "type": "codex",
+            "available": False,
+            "bin": codex_bin,
+            "version": None,
+            "loggedIn": auth_exists,
+            "authFileExists": auth_exists,
+            "authFile": str(auth_path),
+            "idle": False,
+            "status": "unavailable",
+            "error": str(err),
+        }
+
+    if res.returncode != 0:
+        err_msg = (res.stderr or res.stdout).strip() or f"exit={res.returncode}"
+        return {
+            "ok": False,
+            "type": "codex",
+            "available": False,
+            "bin": codex_bin,
+            "version": None,
+            "loggedIn": auth_exists,
+            "authFileExists": auth_exists,
+            "authFile": str(auth_path),
+            "idle": False,
+            "status": "unavailable",
+            "error": err_msg,
+        }
+
+    version_str = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr).strip() else "unknown"
+    return {
+        "ok": True,
+        "type": "codex",
+        "available": True,
+        "bin": codex_bin,
+        "version": version_str,
+        "loggedIn": auth_exists,
+        "authFileExists": auth_exists,
+        "authFile": str(auth_path),
+        "idle": True,
+        "status": "ready" if auth_exists else "not_logged_in",
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    cfg = load_targets(Path(args.targets_file))
+    peer_cli = str(cfg.get("peerCli") or DEFAULT_PEER_CLI)
+    targets = cfg["targets"]
+    if args.target == "all":
+        names = [k for k, v in targets.items() if isinstance(v, dict) and v.get("type") in ("peer", "codex")]
+    else:
+        names = [args.target]
+    results: dict[str, Any] = {}
+    any_err = False
+    for name in names:
+        tcfg = targets.get(name)
+        if not tcfg:
+            results[name] = {"ok": False, "error": f"Unknown target: {name}"}
+            any_err = True
+            continue
+        ttype = tcfg.get("type")
+        if ttype == "peer":
+            info = query_peer_status(peer_cli, tcfg)
+            info["service"] = tcfg.get("service", "")
+            control_url = str(tcfg.get("controlUrl") or "").strip()
+            if control_url:
+                cp_st = query_control_status(control_url, timeout=4.0)
+                info["control"] = cp_st
+                info["controlReady"] = bool(
+                    cp_st.get("ok") and cp_st.get("ready") and cp_st.get("loopRunning") and not cp_st.get("loopPaused")
+                )
+                info["provider"] = cp_st.get("provider")
+                info["model"] = cp_st.get("model")
+            results[name] = info
+        elif ttype == "codex":
+            info = query_codex_status(tcfg)
+            results[name] = info
+        else:
+            results[name] = {"ok": False, "error": f"Status not supported for target type: {ttype}"}
+            any_err = True
+            continue
+        if not results[name].get("ok"):
+            any_err = True
+
+    if args.json:
+        print(json.dumps({"ok": not any_err, "targets": results}, ensure_ascii=False, indent=2))
+        return 0 if not any_err else 1
+
+    for name in names:
+        info = results[name]
+        if not info.get("ok"):
+            print(f"{name:<10} | ERROR: {info.get('error')}")
+            continue
+        if info.get("type") == "codex":
+            state = "READY" if info.get("loggedIn") else "NOT_LOGGED_IN"
+            auth_lbl = "present" if info.get("authFileExists") else "missing"
+            print(f"{name:<10} | {state:<13} | version={info.get('version')} | auth={auth_lbl}")
+            continue
+        state = "IDLE" if info["idle"] else f"BUSY({info['status']})"
+        task = info["taskId"] or "-"
+        rnd = info["round"] if info["round"] is not None else "-"
+        cp_seg = ""
+        if "control" in info:
+            cp = info["control"]
+            if not cp.get("ok"):
+                cp_seg = f" | ctrl=ERR({cp.get('error')})"
+            elif info.get("controlReady"):
+                cp_seg = f" | ctrl=ready | model={info.get('model') or '-'}"
+            else:
+                cp_seg = f" | ctrl=not_ready | model={info.get('model') or '-'}"
+        print(
+            f"{name:<10} | {state:<13} | task={task} | epoch={info['epoch']} | "
+            f"hop={info['hop']} | round={rnd} | phaseAge={info['phaseAge']}{cp_seg}"
+        )
+    return 0 if not any_err else 1
+
+
+def build_default_brief_text(brief_path: Path) -> str:
+    return (
+        f"请严格按 {brief_path} 执行全部交付物并实测验收；"
+        "完成后将完整报告写入 report.md 并调用 peer_report(status=done) 回报。"
+    )
+
+
+def build_codex_env(tcfg: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
+    env = dict(os.environ)
+    proxy_applied: dict[str, str] = {}
+    defaults = tcfg.get("proxyEnv") if isinstance(tcfg.get("proxyEnv"), dict) else {}
+    for key in PROXY_ENV_KEYS:
+        if env.get(key):
+            proxy_applied[key] = env[key]
+        elif defaults.get(key):
+            env[key] = str(defaults[key])
+            proxy_applied[key] = str(defaults[key])
+    return env, proxy_applied
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    cfg = load_targets(Path(args.targets_file))
+    peer_cli = str(cfg.get("peerCli") or DEFAULT_PEER_CLI)
+    runs_root = Path(cfg.get("runsRoot") or DEFAULT_RUNS_ROOT)
+    tcfg = cfg["targets"].get(args.to)
+    if not isinstance(tcfg, dict):
+        raise ValueError(f"Unknown target: {args.to}")
+    ttype = str(tcfg.get("type") or "")
+
+    if ttype != "codex" and not args.text and not args.brief:
+        raise ValueError("Must provide either --text or --brief")
+
+    workdir = args.workdir or str(runs_root / args.task)
+    brief_path: Path | None = None
+    if args.brief:
+        brief_path = Path(args.brief)
+        if not brief_path.is_file():
+            raise FileNotFoundError(f"--brief file does not exist: {brief_path}")
+
+    body_text = (
+        args.text
+        if args.text
+        else (build_default_brief_text(brief_path) if brief_path is not None else args.goal)
+    )
+
+    codex_log_path: Path | None = None
+    codex_last_msg_path: Path | None = None
+    codex_env: dict[str, str] | None = None
+    codex_proxy_applied: dict[str, str] | None = None
+    codex_stdin_from_brief = False
+
+    if ttype == "peer":
+        cmd = [
+            peer_cli,
+            "dispatch",
+            "--url",
+            str(tcfg["url"]),
+            "--token-file",
+            str(tcfg["tokenFile"]),
+            "--task-id",
+            args.task,
+            "--goal",
+            args.goal,
+            "--workdir",
+            workdir,
+            "--text",
+            body_text,
+        ]
+    elif ttype == "subagent":
+        runner = str(tcfg.get("runner") or "node")
+        script = str(tcfg.get("script") or "")
+        if not script:
+            raise ValueError(f"Target '{args.to}' (type=subagent) requires 'script' in targets config")
+        model_name = args.model or str(tcfg.get("defaultModel") or "pro")
+        cmd = [
+            runner,
+            script,
+            "--task",
+            args.task,
+            "--model",
+            model_name,
+            "--no-wait",
+        ]
+        if brief_path is not None:
+            cmd.extend(["--prompt-file", str(brief_path)])
+        else:
+            cmd.extend(["--prompt", body_text])
+    elif ttype == "codex":
+        raw_bin = str(tcfg.get("bin") or DEFAULT_CODEX_BIN)
+        codex_bin = resolve_executable(raw_bin) or raw_bin
+        sandbox = str(tcfg.get("sandbox") or "workspace-write")
+        codex_model = args.model or str(tcfg.get("defaultModel") or "")
+        codex_log_path = Path(workdir) / "codex-run.log"
+        codex_last_msg_path = Path(workdir) / "codex-last-message.txt"
+        codex_env, codex_proxy_applied = build_codex_env(tcfg)
+        cmd = [
+            codex_bin,
+            "exec",
+            "-C",
+            workdir,
+            "-s",
+            sandbox,
+            "--skip-git-repo-check",
+            "--color",
+            "never",
+            "--json",
+            "-o",
+            str(codex_last_msg_path),
+        ]
+        if codex_model:
+            cmd.extend(["-m", codex_model])
+        if brief_path is not None:
+            cmd.append("-")
+            codex_stdin_from_brief = True
+        else:
+            cmd.append(body_text)
+    else:
+        raise ValueError(f"Unsupported target type '{ttype}' for target '{args.to}'")
+
+    if args.dry_run:
+        out: dict[str, Any] = {
+            "ok": True,
+            "dryRun": True,
+            "target": args.to,
+            "targetType": ttype,
+            "taskId": args.task,
+            "goal": args.goal,
+            "workdir": workdir,
+            "briefPath": str(brief_path) if brief_path else None,
+            "command": cmd,
+        }
+        if ttype == "peer":
+            out["preflight"] = {
+                "enabled": not bool(getattr(args, "no_preflight", False)),
+                "probeLlm": bool(getattr(args, "probe_llm", False)),
+                "probeTimeoutSec": float(getattr(args, "probe_timeout", 25.0)),
+                "controlUrl": tcfg.get("controlUrl"),
+                "skippedInDryRun": True,
+            }
+        if ttype == "codex":
+            out["logPath"] = str(codex_log_path)
+            out["lastMessagePath"] = str(codex_last_msg_path)
+            out["proxyEnv"] = codex_proxy_applied or {}
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"[dry-run] target={args.to} task={args.task} workdir={workdir}")
+            print("cmd:", " ".join(json.dumps(c, ensure_ascii=False) if " " in c else c for c in cmd))
+            if ttype == "codex":
+                print(f"log: {codex_log_path}")
+        return 0
+
+    if ttype == "codex":
+        workdir_path = Path(workdir)
+        workdir_path.mkdir(parents=True, exist_ok=True)
+        assert codex_log_path is not None
+        resolved_bin = resolve_executable(cmd[0])
+        if not resolved_bin:
+            raise FileNotFoundError(f"codex binary not found or not executable: {cmd[0]}")
+        cmd[0] = resolved_bin
+
+        prompt_stdin_path: Path | None = None
+        if codex_stdin_from_brief and brief_path is not None:
+            if args.text:
+                prompt_stdin_path = workdir_path / "codex-prompt.txt"
+                combined = f"{args.text}\n\n" + brief_path.read_text(encoding="utf-8")
+                prompt_stdin_path.write_text(combined, encoding="utf-8")
+            else:
+                prompt_stdin_path = brief_path
+
+        ts_now = now_iso()
+        stdin_fh = None
+        with codex_log_path.open("ab") as log_fh:
+            header = f"=== dispatch codex task={args.task} ts={ts_now} workdir={workdir} ===\n".encode("utf-8")
+            log_fh.write(header)
+            log_fh.flush()
+            try:
+                if prompt_stdin_path is not None:
+                    stdin_fh = prompt_stdin_path.open("rb")
+                proc = subprocess.Popen(
+                    cmd,
+                    cwd=workdir,
+                    stdin=stdin_fh if stdin_fh is not None else subprocess.DEVNULL,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    env=codex_env,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            finally:
+                if stdin_fh is not None:
+                    stdin_fh.close()
+
+        ev = {
+            "event": "dispatch",
+            "ts": ts_now,
+            "taskId": args.task,
+            "target": args.to,
+            "goal": args.goal,
+            "workdir": workdir,
+            "briefPath": str(brief_path) if brief_path else None,
+            "epoch": None,
+            "status": "running",
+            "pid": proc.pid,
+            "logPath": str(codex_log_path),
+        }
+        append_episode_event(Path(args.episodes_file), ev)
+        out = {
+            "ok": True,
+            "event": ev,
+            "pid": proc.pid,
+            "logPath": str(codex_log_path),
+            "lastMessagePath": str(codex_last_msg_path),
+            "command": cmd,
+        }
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            print(f"DISPATCHED {args.task} -> {args.to} (pid={proc.pid}, log={codex_log_path})")
+        return 0
+
+    preflight_res: dict[str, Any] | None = None
+    if ttype == "peer" and not bool(getattr(args, "no_preflight", False)):
+        preflight_res = run_peer_preflight(
+            target_name=args.to,
+            peer_cli=peer_cli,
+            tcfg=tcfg,
+            all_targets=cfg["targets"],
+            probe_llm=bool(getattr(args, "probe_llm", False)),
+            probe_timeout=float(getattr(args, "probe_timeout", 25.0)),
+        )
+        if not preflight_res.get("ok"):
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "preflightFailed": True,
+                            "target": args.to,
+                            "taskId": args.task,
+                            "preflight": preflight_res,
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"dispatch preflight failed: {preflight_res.get('message')}", file=sys.stderr)
+            return 3
+
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if res.returncode != 0:
+        err_msg = (res.stderr or res.stdout).strip() or f"exit={res.returncode}"
+        raise RuntimeError(f"dispatch send failed ({args.to}): {err_msg}")
+
+    epoch: int | None = None
+    post_status: dict[str, Any] | None = None
+    if ttype == "peer":
+        post_status = query_peer_status(peer_cli, tcfg)
+        epoch = post_status.get("epoch")
+
+    ev = {
+        "event": "dispatch",
+        "ts": now_iso(),
+        "taskId": args.task,
+        "target": args.to,
+        "goal": args.goal,
+        "workdir": workdir,
+        "briefPath": str(brief_path) if brief_path else None,
+        "epoch": epoch,
+        "status": "running",
+    }
+    append_episode_event(Path(args.episodes_file), ev)
+
+    out = {
+        "ok": True,
+        "event": ev,
+        "stdout": res.stdout.strip(),
+        "postStatus": post_status,
+    }
+    if preflight_res is not None:
+        out["preflight"] = preflight_res
+    if args.json:
+        print(json.dumps(out, ensure_ascii=False, indent=2))
+    else:
+        print(f"DISPATCHED {args.task} -> {args.to} (epoch={epoch})")
+        if post_status and post_status.get("raw"):
+            print("status:", post_status["raw"])
+    return 0
+
+
+def cmd_steer(args: argparse.Namespace) -> int:
+    cfg = load_targets(Path(args.targets_file))
+    peer_cli = str(cfg.get("peerCli") or DEFAULT_PEER_CLI)
+    tcfg = cfg["targets"].get(args.to)
+    if not tcfg or tcfg.get("type") != "peer":
+        raise ValueError(f"steer only supports type=peer targets, got: {args.to}")
+
+    cmd = [
+        peer_cli,
+        "steer",
+        "--url",
+        str(tcfg["url"]),
+        "--token-file",
+        str(tcfg["tokenFile"]),
+        "--task-id",
+        args.task,
+        "--text",
+        args.text,
+    ]
+    if args.expected_epoch is not None:
+        cmd.extend(["--expected-epoch", str(args.expected_epoch)])
+
+    if args.dry_run:
+        out = {"ok": True, "dryRun": True, "action": "steer", "target": args.to, "taskId": args.task, "command": cmd}
+        print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"[dry-run] steer {args.to} {args.task}")
+        return 0
+
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout).strip() or f"exit={res.returncode}")
+
+    ev = {
+        "event": "steer",
+        "ts": now_iso(),
+        "taskId": args.task,
+        "target": args.to,
+        "text": args.text,
+        "expectedEpoch": args.expected_epoch,
+    }
+    append_episode_event(Path(args.episodes_file), ev)
+    if args.json:
+        print(json.dumps({"ok": True, "event": ev, "stdout": res.stdout.strip()}, ensure_ascii=False, indent=2))
+    else:
+        print(f"STEERED {args.task} on {args.to}")
+    return 0
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    cfg = load_targets(Path(args.targets_file))
+    peer_cli = str(cfg.get("peerCli") or DEFAULT_PEER_CLI)
+    tcfg = cfg["targets"].get(args.to)
+    if not tcfg or tcfg.get("type") != "peer":
+        raise ValueError(f"cancel only supports type=peer targets, got: {args.to}")
+
+    cmd = [
+        peer_cli,
+        "cancel",
+        "--url",
+        str(tcfg["url"]),
+        "--token-file",
+        str(tcfg["tokenFile"]),
+        "--task-id",
+        args.task,
+    ]
+    if args.text:
+        cmd.extend(["--text", args.text])
+
+    if args.dry_run:
+        out = {"ok": True, "dryRun": True, "action": "cancel", "target": args.to, "taskId": args.task, "command": cmd}
+        print(json.dumps(out, ensure_ascii=False, indent=2) if args.json else f"[dry-run] cancel {args.to} {args.task}")
+        return 0
+
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError((res.stderr or res.stdout).strip() or f"exit={res.returncode}")
+
+    ev = {
+        "event": "cancel",
+        "ts": now_iso(),
+        "taskId": args.task,
+        "target": args.to,
+        "reason": args.text or "",
+    }
+    append_episode_event(Path(args.episodes_file), ev)
+    if args.json:
+        print(json.dumps({"ok": True, "event": ev, "stdout": res.stdout.strip()}, ensure_ascii=False, indent=2))
+    else:
+        print(f"CANCELLED {args.task} on {args.to}")
+    return 0
+
+
+def cmd_finish(args: argparse.Namespace) -> int:
+    episodes_path = Path(args.episodes_file)
+    events = load_episodes(episodes_path)
+    now_dt = dt.datetime.now().astimezone()
+
+    last_dispatch: dict[str, Any] | None = None
+    for ev in events:
+        if ev.get("taskId") == args.task and ev.get("event") == "dispatch":
+            last_dispatch = ev
+
+    wall_sec: float | None = args.wall_sec
+    if wall_sec is None and last_dispatch is not None:
+        start_dt = parse_ts(last_dispatch.get("ts"))
+        if start_dt is not None:
+            wall_sec = round(max(0.0, (now_dt - start_dt).total_seconds()), 1)
+
+    target = args.target or (last_dispatch.get("target") if last_dispatch else "unknown")
+    report_path = Path(args.report) if args.report else (DEFAULT_RUNS_ROOT / args.task / "report.md")
+    report_exists = report_path.is_file()
+    kit_used = [k.strip() for k in (args.kit_used or "").split(",") if k.strip()]
+
+    ev: dict[str, Any] = {
+        "event": "finish",
+        "ts": now_dt.isoformat(timespec="seconds"),
+        "taskId": args.task,
+        "target": target,
+        "outcome": args.outcome,
+        "wallSec": wall_sec,
+        "reportPath": str(report_path),
+        "reportExists": report_exists,
+        "kitUsed": kit_used,
+    }
+    if args.calls is not None:
+        ev["calls"] = args.calls
+    if args.note:
+        ev["note"] = args.note.strip()
+
+    append_episode_event(episodes_path, ev)
+    if args.json:
+        print(json.dumps({"ok": True, "event": ev}, ensure_ascii=False, indent=2))
+    else:
+        print(
+            f"FINISHED {args.task} | outcome={args.outcome} | target={target} | "
+            f"wall={wall_sec}s | report={'yes' if report_exists else 'no'}"
+        )
+    return 0
+
+
+def _infer_wall_sec(started_at: Any, ended_at: Any) -> float | None:
+    s_dt = parse_ts(started_at)
+    e_dt = parse_ts(ended_at)
+    if s_dt is None or e_dt is None:
+        return None
+    return round(max(0.0, (e_dt - s_dt).total_seconds()), 1)
+
+
+def aggregate_episodes(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_task: dict[str, dict[str, Any]] = {}
+    has_finish_on_last: dict[str, bool] = {}
+    order: list[str] = []
+    for ev in events:
+        tid = ev.get("taskId")
+        if not isinstance(tid, str) or not tid:
+            continue
+        if tid not in by_task:
+            order.append(tid)
+            has_finish_on_last[tid] = False
+            by_task[tid] = {
+                "taskId": tid,
+                "target": ev.get("target") or "unknown",
+                "goal": ev.get("goal") or "",
+                "status": "running",
+                "outcome": None,
+                "steerCount": 0,
+                "wallSec": None,
+                "totalWallSec": None,
+                "attemptCount": 0,
+                "cancelledAttempts": 0,
+                "failedAttempts": 0,
+                "attempts": [],
+                "reportPath": None,
+                "reportExists": False,
+                "kitUsed": [],
+                "startedAt": ev.get("ts"),
+                "updatedAt": ev.get("ts"),
+                "seeded": bool(ev.get("seeded")),
+            }
+        row = by_task[tid]
+        if ev.get("ts"):
+            row["updatedAt"] = ev["ts"]
+        if ev.get("target"):
+            row["target"] = ev["target"]
+        if ev.get("goal"):
+            row["goal"] = ev["goal"]
+        if ev.get("seeded"):
+            row["seeded"] = True
+
+        etype = ev.get("event")
+        if etype == "dispatch":
+            row["status"] = "running"
+            row["outcome"] = None
+            if not row["startedAt"] and ev.get("ts"):
+                row["startedAt"] = ev["ts"]
+            row["attempts"].append({
+                "target": ev.get("target") or row["target"],
+                "outcome": None,
+                "wallSec": None,
+                "wallSecSource": None,
+                "startedAt": ev.get("ts"),
+                "endedAt": None,
+            })
+            has_finish_on_last[tid] = False
+        elif etype == "steer":
+            row["steerCount"] += 1
+        elif etype == "cancel":
+            row["status"] = "cancelled"
+            row["outcome"] = "cancelled"
+            if not row["attempts"] or has_finish_on_last[tid]:
+                row["attempts"].append({
+                    "target": ev.get("target") or row["target"],
+                    "outcome": "cancelled",
+                    "wallSec": None,
+                    "wallSecSource": None,
+                    "startedAt": ev.get("ts"),
+                    "endedAt": ev.get("ts"),
+                })
+                has_finish_on_last[tid] = False
+            else:
+                att = row["attempts"][-1]
+                att["outcome"] = "cancelled"
+                if ev.get("ts"):
+                    att["endedAt"] = ev["ts"]
+                if ev.get("target"):
+                    att["target"] = ev["target"]
+                if att["wallSec"] is None:
+                    inferred = _infer_wall_sec(att.get("startedAt"), att.get("endedAt"))
+                    if inferred is not None:
+                        att["wallSec"] = inferred
+                        att["wallSecSource"] = "inferred_cancel"
+        elif etype == "finish":
+            outcome = ev.get("outcome") or "done"
+            row["status"] = outcome
+            row["outcome"] = outcome
+            raw_wall = ev.get("wallSec")
+            fin_wall = float(raw_wall) if isinstance(raw_wall, (int, float)) else None
+            if fin_wall is not None:
+                row["wallSec"] = fin_wall
+            if ev.get("reportPath"):
+                row["reportPath"] = ev["reportPath"]
+            if "reportExists" in ev:
+                row["reportExists"] = bool(ev["reportExists"])
+            if isinstance(ev.get("kitUsed"), list):
+                row["kitUsed"] = list(dict.fromkeys(row["kitUsed"] + [str(x) for x in ev["kitUsed"] if x]))
+            if not row["attempts"]:
+                row["attempts"].append({
+                    "target": ev.get("target") or row["target"],
+                    "outcome": outcome,
+                    "wallSec": fin_wall,
+                    "wallSecSource": "finish" if fin_wall is not None else None,
+                    "startedAt": ev.get("ts"),
+                    "endedAt": ev.get("ts"),
+                })
+            else:
+                att = row["attempts"][-1]
+                att["outcome"] = outcome
+                if ev.get("ts"):
+                    att["endedAt"] = ev["ts"]
+                if ev.get("target"):
+                    att["target"] = ev["target"]
+                if fin_wall is not None:
+                    att["wallSec"] = fin_wall
+                    att["wallSecSource"] = "finish"
+                elif att["wallSec"] is None:
+                    inferred = _infer_wall_sec(att.get("startedAt"), att.get("endedAt"))
+                    if inferred is not None:
+                        att["wallSec"] = inferred
+                        att["wallSecSource"] = "inferred_finish"
+            has_finish_on_last[tid] = True
+
+    for tid in order:
+        row = by_task[tid]
+        attempts = row["attempts"]
+        row["attemptCount"] = len(attempts)
+        row["cancelledAttempts"] = sum(1 for a in attempts if a.get("outcome") == "cancelled")
+        row["failedAttempts"] = sum(1 for a in attempts if a.get("outcome") == "failed")
+        attempt_walls = [float(a["wallSec"]) for a in attempts if isinstance(a.get("wallSec"), (int, float))]
+        row["totalWallSec"] = round(sum(attempt_walls), 1) if attempt_walls else None
+
+    return [by_task[tid] for tid in order]
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    rows = aggregate_episodes(load_episodes(Path(args.episodes_file)))
+    if args.task:
+        rows = [r for r in rows if r["taskId"] == args.task]
+    if args.limit > 0:
+        rows = rows[-args.limit :]
+
+    if args.json:
+        print(json.dumps({"count": len(rows), "items": rows}, ensure_ascii=False, indent=2))
+        return 0
+
+    if not rows:
+        print("(no episodes recorded)")
+        return 0
+
+    for r in rows:
+        wall = f"{r['wallSec']}s" if r["wallSec"] is not None else "-"
+        rep = "yes" if r["reportExists"] else "no"
+        kits = ",".join(r["kitUsed"]) if r["kitUsed"] else "-"
+        seed_tag = " [seed]" if r["seeded"] else ""
+        att_seg = ""
+        if r["attemptCount"] > 1:
+            tot = f" total={r['totalWallSec']}s" if r["totalWallSec"] is not None else ""
+            att_seg = f" | attempts={r['attemptCount']}{tot}"
+        print(
+            f"[{r['status']:<9}] {r['taskId']} | target={r['target']} | "
+            f"steers={r['steerCount']} | wall={wall}{att_seg} | report={rep} | kit={kits}{seed_tag}"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="dispatch",
+        description="Unified delegation CLI (peer workers / subagent / codex) with append-only episode telemetry.",
+    )
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_st = sub.add_parser("status", help="Query target status (<target>|all)")
+    p_st.add_argument("target", nargs="?", default="all")
+    p_st.add_argument("--targets-file", default=str(DEFAULT_TARGETS_FILE))
+    p_st.add_argument("--json", action="store_true")
+    p_st.set_defaults(func=cmd_status)
+
+    p_send = sub.add_parser("send", help="Dispatch a task to a configured target")
+    p_send.add_argument("--to", required=True)
+    p_send.add_argument("--task", required=True)
+    p_send.add_argument("--goal", required=True)
+    p_send.add_argument("--text", default="")
+    p_send.add_argument("--brief", default="")
+    p_send.add_argument("--workdir", default="")
+    p_send.add_argument("--model", default="", help="Optional model override")
+    p_send.add_argument("--probe-llm", action="store_true", help="Probe target control-plane /api/providers/<active>/test before dispatching")
+    p_send.add_argument("--probe-timeout", type=float, default=25.0, help="Timeout seconds for --probe-llm (default: 25)")
+    p_send.add_argument("--no-preflight", action="store_true", help="Skip peer IDLE + control-plane readiness preflight checks")
+    p_send.add_argument("--dry-run", action="store_true")
+    p_send.add_argument("--targets-file", default=str(DEFAULT_TARGETS_FILE))
+    p_send.add_argument("--episodes-file", default=str(DEFAULT_EPISODES_FILE))
+    p_send.add_argument("--json", action="store_true")
+    p_send.set_defaults(func=cmd_send)
+
+    p_steer = sub.add_parser("steer", help="Send a steer instruction to a running peer task")
+    p_steer.add_argument("--to", required=True)
+    p_steer.add_argument("--task", required=True)
+    p_steer.add_argument("--text", required=True)
+    p_steer.add_argument("--expected-epoch", type=int, default=None)
+    p_steer.add_argument("--dry-run", action="store_true")
+    p_steer.add_argument("--targets-file", default=str(DEFAULT_TARGETS_FILE))
+    p_steer.add_argument("--episodes-file", default=str(DEFAULT_EPISODES_FILE))
+    p_steer.add_argument("--json", action="store_true")
+    p_steer.set_defaults(func=cmd_steer)
+
+    p_can = sub.add_parser("cancel", help="Cancel a running peer task")
+    p_can.add_argument("--to", required=True)
+    p_can.add_argument("--task", required=True)
+    p_can.add_argument("--text", "--reason", dest="text", default="")
+    p_can.add_argument("--dry-run", action="store_true")
+    p_can.add_argument("--targets-file", default=str(DEFAULT_TARGETS_FILE))
+    p_can.add_argument("--episodes-file", default=str(DEFAULT_EPISODES_FILE))
+    p_can.add_argument("--json", action="store_true")
+    p_can.set_defaults(func=cmd_cancel)
+
+    p_fin = sub.add_parser("finish", help="Record episode completion into episodes.jsonl")
+    p_fin.add_argument("--task", required=True)
+    p_fin.add_argument("--outcome", required=True, choices=["done", "failed", "cancelled"])
+    p_fin.add_argument("--target", default=None)
+    p_fin.add_argument("--report", default="")
+    p_fin.add_argument("--note", default="")
+    p_fin.add_argument("--calls", type=int, default=None)
+    p_fin.add_argument("--wall-sec", type=float, default=None)
+    p_fin.add_argument("--kit-used", default="")
+    p_fin.add_argument("--episodes-file", default=str(DEFAULT_EPISODES_FILE))
+    p_fin.add_argument("--json", action="store_true")
+    p_fin.set_defaults(func=cmd_finish)
+
+    p_hist = sub.add_parser("history", help="Show aggregated episode history")
+    p_hist.add_argument("--limit", type=int, default=15)
+    p_hist.add_argument("--task", default="")
+    p_hist.add_argument("--episodes-file", default=str(DEFAULT_EPISODES_FILE))
+    p_hist.add_argument("--json", action="store_true")
+    p_hist.set_defaults(func=cmd_history)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    try:
+        return args.func(args)
+    except Exception as err:
+        print(f"dispatch error: {err}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

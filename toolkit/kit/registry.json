@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "skills": [
+    {
+      "name": "dispatch",
+      "summary": "Unified delegation contract CLI (peer workers / subagent / codex) with preflight checks and append-only episode telemetry (episodes.jsonl)",
+      "sourceRun": "self-evo-step1",
+      "createdAt": "2026-12-12T17:30:00+08:00",
+      "smokeTest": "tests/test_kit_and_dispatch.py"
+    }
+  ]
+}

@@ -1,0 +1,23 @@
+[Unit]
+Description=Cortico Peer Stream Worker
+After=network-online.target cortico-mem-http.service
+Wants=cortico-mem-http.service
+
+[Service]
+Type=simple
+WorkingDirectory=/var/lib/cortico/worker
+EnvironmentFile=/var/lib/cortico/worker/.env
+Environment=NODE_ENV=production
+Environment=WORKER_PAUSE_ON_START=0
+ExecStart=/usr/local/bin/node /opt/cortico/app/bin/cortico.js --config /var/lib/cortico/worker/config.json --persona /var/lib/cortico/worker/worker-persona.mjs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Expected secrets inside EnvironmentFile (/var/lib/cortico/worker/.env):
+# PEER_STREAM_TOKEN=__REPLACE_WITH_PEER_STREAM_TOKEN__
+# PEER_CALLBACK_TOKEN=__REPLACE_WITH_PEER_CALLBACK_TOKEN__
+
+[Install]
+WantedBy=default.target

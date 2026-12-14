@@ -1,0 +1,87 @@
+diff --git a/src/core/loop.ts b/src/core/loop.ts
+index 4d56c05..1e95671 100644
+--- a/src/core/loop.ts
++++ b/src/core/loop.ts
+@@ -1439,6 +1439,7 @@ export class MainLoop {
+       const streamedNames: string[] = [];
+       // endsTurn 工具真正执行过(没被屏障跳过、参数合法)才算数
+       let turnEnded = false;
++      let hasClosedCallExecuted = false;
+       const toolsStart = Date.now();
+       const callCtx = turnIntegrity ? { ...ctx, integrity: turnIntegrity } : ctx;
+       // 仅更新流后闭合调用（如 GW-02 前缀重同步延迟到终帧的调用）；流中已触发的调用保持流前 ctx（无事后 turnIntegrity）
+@@ -1503,6 +1504,7 @@ export class MainLoop {
+             );
+             if (!this.active(generation)) return;
+           }
++          if (!wasSkipped) hasClosedCallExecuted = true;
+           if (pastBarrier && !streamedNames.includes(def.name)) streamedNames.push(def.name);
+           if (def.barrierAfter) barrierHit = true;
+           if (!wasSkipped && def.endsTurn) turnEnded = true;
+@@ -1522,11 +1524,15 @@ export class MainLoop {
+ 
+       // soft 大于 hard 时永远到不了，等于 hard 时提示只进最后一条回执、没有下一轮照着收尾;两种都提前到 hard 的前一轮。
+       const receiptTexts = results.map(textOf);
+-      const hint = results.length > 0
++      const roundHint = results.length > 0
+         ? (round === Math.min(caps.soft, caps.hard - 1) ? caps.softHint?.()
+           : round >= caps.hard && !turnEnded ? caps.hardHint?.()
+             : null)
+         : null;
++      const incompleteHint = hasClosedCallExecuted && incomplete && !turnEnded
++        ? `（机械层提示）本次响应在截止处被切断${incomplete.incompleteReason ? `（${incomplete.incompleteReason}）` : ''}，其后未闭合内容未收到。`
++        : null;
++      const hint = [incompleteHint, roundHint].filter(Boolean).join('\n') || null;
+       if (hint) {
+         const lastIdx = results.length - 1;
+         results[lastIdx] = withText(results[lastIdx], appendRoundHint(receiptTexts[lastIdx], hint));
+@@ -1567,7 +1573,7 @@ export class MainLoop {
+         this.finishTurn();
+         return;
+       }
+-      noteRound('continue', { toolCalls: calls.length, arrived: arrived.length });
++      noteRound('continue', { toolCalls: calls.length, arrived: arrived.length, ...(incomplete ? { incompleteReason: incomplete.incompleteReason } : {}) });
+     }
+   }
+ 
+diff --git a/test/w395-host-synergy.test.mjs b/test/w395-host-synergy.test.mjs
+index 6263031..8875ee8 100644
+--- a/test/w395-host-synergy.test.mjs
++++ b/test/w395-host-synergy.test.mjs
+@@ -418,3 +418,36 @@ test('Synergy 3 (GW-02): MainLoop forwards ToolCallContext.integrity across runT
+   assert.match(typesSrc, /integrity\?:\s*'clean'\s*\|\s*'resynced';/);
+   assert.match(typesSrc, /maxResultChars\?:\s*number;/);
+ });
++
++test('FLU-03 (G2): MainLoop appends incomplete truncation hint to last tool receipt when response is incomplete with closed calls', async (t) => {
++  let step = 0;
++  const capturedInputs = [];
++  const harness = makeLoopHarness(t, {
++    tools: [{
++      name: 'workspace_write',
++      tags: ['write'],
++      description: 'write',
++      parameters: { type: 'object', properties: { path: { type: 'string' } } },
++      handler: async (args) => `WRITE ${args.path} (10B, 1 lines)`,
++    }],
++    llmRespond: async (req) => {
++      step++;
++      capturedInputs.push(req.input);
++      if (step === 1) {
++        const resp = makeCallResponse('inc1', [{ callId: 'c_inc_1', name: 'workspace_write', args: { path: 'a.kt' } }]);
++        resp.status = 'incomplete';
++        resp.incomplete_details = { reason: 'deadline' };
++        return { response: resp, origin: ORIGIN, attempts: [makeAttempt('inc1', 'clean')] };
++      }
++      return { response: makeCallResponse('inc2', [], 'recovered'), origin: ORIGIN, attempts: [makeAttempt('inc2', 'clean')] };
++    },
++  });
++
++  await harness.sendEventAndWaitIdle('write files');
++  assert.equal(step, 2);
++  const secondTurnItems = capturedInputs[1] ?? [];
++  const receiptItem = secondTurnItems.find((it) => it.type === 'function_call_output' && it.call_id === 'c_inc_1');
++  assert.ok(receiptItem, 'expected function_call_output for c_inc_1');
++  assert.match(receiptItem.output, /WRITE a\.kt/);
++  assert.match(receiptItem.output, /本次响应在截止处被切断（deadline），其后未闭合内容未收到/);
++});

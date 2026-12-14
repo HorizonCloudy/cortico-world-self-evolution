@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Self-Evolution Ledger Event Schema",
+  "description": "Append-only JSONL event log for self-evolution proposals, canary rollouts, verdicts, rollbacks, and historical seeds.",
+  "type": "object",
+  "required": ["event", "id", "ts"],
+  "properties": {
+    "event": {
+      "type": "string",
+      "enum": ["seed", "propose", "canary", "verdict", "rollback"]
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{2,79}$"
+    },
+    "ts": {
+      "type": "string",
+      "description": "ISO-8601 UTC or offset timestamp"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source": {
+      "type": "string",
+      "enum": ["human", "self_log"]
+    },
+    "triggerEvidence": {
+      "type": "string",
+      "minLength": 1
+    },
+    "commitOrArtifact": {
+      "type": "string",
+      "minLength": 1
+    },
+    "prediction": {
+      "type": "string",
+      "minLength": 1
+    },
+    "windowHours": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "minCalls": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "verdict": {
+      "type": "string",
+      "enum": ["pending", "pass", "partial", "fail", "rolled_back"]
+    },
+    "result": {
+      "type": "string",
+      "enum": ["pass", "partial", "fail", "rolled_back"]
+    },
+    "metrics": {
+      "type": "object"
+    },
+    "note": {
+      "type": "string"
+    }
+  }
+}

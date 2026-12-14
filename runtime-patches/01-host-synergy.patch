@@ -1,0 +1,564 @@
+diff --git a/src/core/loop.ts b/src/core/loop.ts
+index 1d73623..4d56c05 100644
+--- a/src/core/loop.ts
++++ b/src/core/loop.ts
+@@ -1266,6 +1266,7 @@ export class MainLoop {
+       let assistant: ContextRecord[];
+       let incomplete: IncompleteTurnContext | undefined;
+       let meters: TokenMeters | null = null;
++      let turnIntegrity: 'clean' | 'resynced' | undefined;
+       const outbound = this.outboundMessages();
+       const sources = this.inputSources();
+       const usage = { prefixHash: prefixFingerprint(outbound), sources };
+@@ -1316,6 +1317,10 @@ export class MainLoop {
+           return;
+         }
+         meters = res.attempts[res.attempts.length - 1].meters;
++        const routing = meters?.native?.robinRouting as { toolCallIntegrity?: unknown } | undefined;
++        if (routing?.toolCallIntegrity === 'clean' || routing?.toolCallIntegrity === 'resynced') {
++          turnIntegrity = routing.toolCallIntegrity;
++        }
+         this.lastUsage = usageCounters(meters);
+         this.mainTrack?.recordAttempts(res.attempts, undefined, usage);
+         this.noteStallsRecovered(consecutiveFailures > 0);
+@@ -1435,9 +1440,12 @@ export class MainLoop {
+       // endsTurn 工具真正执行过(没被屏障跳过、参数合法)才算数
+       let turnEnded = false;
+       const toolsStart = Date.now();
++      const callCtx = turnIntegrity ? { ...ctx, integrity: turnIntegrity } : ctx;
++      // 仅更新流后闭合调用（如 GW-02 前缀重同步延迟到终帧的调用）；流中已触发的调用保持流前 ctx（无事后 turnIntegrity）
++      if (turnIntegrity) eager?.setContext(callCtx);
+       const toolDispatch = eager ?? (calls.length > 1
+         ? new EagerDispatch(
+-            () => this.toolDefs, ctx, log, decl.id, this.d.toolLog,
++            () => this.toolDefs, callCtx, log, decl.id, this.d.toolLog,
+             () => this.active(generation),
+             (name) => this.worldToolOwners.get(name),
+             flight.interrupt.signal,
+@@ -1490,7 +1498,7 @@ export class MainLoop {
+               continue;
+             }
+             out = await runToolHandler(
+-              def, args, ctx, call.call_id, decl.id, log, this.d.toolLog,
++              def, args, callCtx, call.call_id, decl.id, log, this.d.toolLog,
+               () => this.active(generation), this.worldToolOwners.get(def.name), flight.interrupt.signal, this.toolStarted,
+             );
+             if (!this.active(generation)) return;
+@@ -1499,8 +1507,9 @@ export class MainLoop {
+           if (def.barrierAfter) barrierHit = true;
+           if (!wasSkipped && def.endsTurn) turnEnded = true;
+         }
+-        if (out.text.length > LARGE_RESULT_WARN_CHARS) {
+-          log.warn('工具回执过长,体积归 World 管', { tool: call.name, chars: out.text.length, limit: LARGE_RESULT_WARN_CHARS });
++        const warnLimit = def?.maxResultChars ?? LARGE_RESULT_WARN_CHARS;
++        if (out.text.length > warnLimit) {
++          log.warn('工具回执过长,体积归 World 管', { tool: call.name, chars: out.text.length, limit: warnLimit });
+         }
+         results.push(this.toolResult(call.call_id, out));
+       }
+@@ -2473,7 +2482,7 @@ export class EagerDispatch {
+   private nextIndex = 0;
+   constructor(
+     private readonly defs: () => ToolDef[],
+-    private readonly ctx: ToolCallContext,
++    private ctx: ToolCallContext,
+     private readonly log: Logger,
+     private readonly role: string,
+     private readonly toolLog?: ToolCallLog,
+@@ -2485,6 +2494,10 @@ export class EagerDispatch {
+     private readonly started?: (name: string) => () => void,
+   ) {}
+ 
++  setContext(ctx: ToolCallContext): void {
++    this.ctx = ctx;
++  }
++
+ 
+   onEvent(event: StreamEvent): void {
+     if (!this.active()) return;
+diff --git a/src/core/truncate.ts b/src/core/truncate.ts
+index 8f58686..504d48c 100644
+--- a/src/core/truncate.ts
++++ b/src/core/truncate.ts
+@@ -14,7 +14,7 @@ export const FOLD_THRESHOLD = 600;
+ /** 折叠后入参 JSON 占位串的最大字符数 */
+ export const FOLD_ARGS_MAX_CHARS = 160;
+ /** 折叠后回执单行锚点的最大字符数 */
+-export const FOLD_OUTPUT_MAX_CHARS = 140;
++export const FOLD_OUTPUT_MAX_CHARS = 160;
+ 
+ function cleanInline(value: unknown, maxChars: number): string {
+   const normalized = String(value ?? '').replace(/[\r\n\t ]+/g, ' ').trim();
+@@ -164,6 +164,11 @@ export function foldCallArguments(rawArgs: string): string {
+ export function foldCallOutput(rawOutput: string): string {
+   const trimmed = rawOutput.trim();
+   const segments: string[] = [`${rawOutput.length} chars`];
++  const pushPlainAnchor = (): void => {
++    const firstLine = trimmed.split(/\r?\n/, 1)[0]?.trim() ?? '';
++    if (firstLine) segments.push(cleanInline(firstLine, 120));
++    segments.push(`${rawOutput.split('\n').length} lines`);
++  };
+   if (trimmed.startsWith('[tool failed]')) {
+     const reason = cleanInline(trimmed.slice('[tool failed]'.length), 52);
+     segments.push(reason ? `failed: ${reason}` : 'failed');
+@@ -193,10 +198,10 @@ export function foldCallOutput(rawOutput: string): string {
+         segments.push(`logPath=${compactPath(obj.logPath, 36)}`);
+       }
+     } else {
+-      segments.push(`${rawOutput.split('\n').length} lines`);
++      pushPlainAnchor();
+     }
+   } else {
+-    segments.push(`${rawOutput.split('\n').length} lines`);
++    pushPlainAnchor();
+   }
+   const prefix = '[result folded: ';
+   const suffix = ']';
+diff --git a/src/core/types.ts b/src/core/types.ts
+index dfbe813..f86a408 100644
+--- a/src/core/types.ts
++++ b/src/core/types.ts
+@@ -247,6 +247,8 @@ export interface ToolCallContext {
+    * 还会在 interrupt 事件到达时触发。耗时工具必须在提交外部副作用前检查此信号。
+    */
+   signal?: AbortSignal;
++  /** 传输层工具调用完整性（如网关发生前缀重同步时为 'resynced'）。 */
++  integrity?: 'clean' | 'resynced';
+ }
+ 
+ /**
+@@ -284,6 +286,8 @@ export interface ToolDef extends ToolSchema {
+    * 并在回执末尾注明执行期间发出过打断信号。缺省时工具执行到结束，interrupt 只跳过本轮尚未开始的调用。
+    */
+   interruptible?: boolean;
++  /** 单条工具回执告警阈值（字符数）；缺省使用 Core 的 LARGE_RESULT_WARN_CHARS。 */
++  maxResultChars?: number;
+   handler: (args: Record<string, unknown>, ctx: ToolCallContext) => Promise<string | ToolOutcome>;
+ }
+ 
+diff --git a/test/w395-host-synergy.test.mjs b/test/w395-host-synergy.test.mjs
+new file mode 100644
+index 0000000..6263031
+--- /dev/null
++++ b/test/w395-host-synergy.test.mjs
+@@ -0,0 +1,420 @@
++import assert from 'node:assert/strict';
++import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import test from 'node:test';
++import { CORE_DEFAULTS } from '../src/core/config.ts';
++import { WakeBus } from '../src/core/bus.ts';
++import { JsonlEventStore } from '../src/core/event-store.ts';
++import { unknownMeters } from '../src/core/generation.ts';
++import { LARGE_RESULT_WARN_CHARS, MainLoop } from '../src/core/loop.ts';
++import { SessionLog } from '../src/core/session.ts';
++import { CoreState } from '../src/core/state.ts';
++import { FOLD_OUTPUT_MAX_CHARS, FOLD_THRESHOLD, foldCallOutput, rebuildTail } from '../src/core/truncate.ts';
++import { createResponse } from '../src/protocol/open-responses/index.ts';
++import { functionCall, functionResult, message } from '../src/protocol/open-responses/context.ts';
++
++const ORIGIN = {
++  instance: 'test-endpoint',
++  module: 'test-provider',
++  model: 'test-model',
++  compatibilityDomain: 'test',
++};
++
++function makeSpyLogger() {
++  const warnings = [];
++  const log = {
++    trace: () => {},
++    debug: () => {},
++    info: () => {},
++    warn: (msg, data) => warnings.push({ msg, data }),
++    error: () => {},
++    emit: () => {},
++    child: () => log,
++  };
++  return { log, warnings };
++}
++
++function makeLoopHarness(t, { tools, llmRespond, outputTap }) {
++  const dir = mkdtempSync(join(tmpdir(), 'cortico-synergy-'));
++  t.after(() => rmSync(dir, { recursive: true, force: true }));
++
++  const { log, warnings } = makeSpyLogger();
++  const cfg = {
++    ...CORE_DEFAULTS,
++    batching: { quietGapMs: 1, minBatchAgeMs: 0, maxBatchAgeMs: 5, maxBatchSize: 1 },
++  };
++  const store = new JsonlEventStore({ dataDir: dir, run: 'test-run', log });
++  const session = new SessionLog(dir);
++  const state = new CoreState(dir);
++  const bus = new WakeBus(cfg.batching, log);
++
++  let idleResolve;
++  let idlePromise = new Promise((resolve) => { idleResolve = resolve; });
++
++  const loop = new MainLoop({
++    cfg,
++    llm: { respond: llmRespond },
++    persona: {
++      systemSegments: async () => [{ text: 'system prompt', source: 'persona' }],
++      onIdle: () => { idleResolve(); },
++    },
++    decl: {
++      id: 'main',
++      label: 'Main',
++      rounds: () => ({ soft: 8, hard: 12 }),
++      persistent: true,
++      receivesEvents: true,
++      ...(outputTap ? { outputTap } : {}),
++      tools: () => tools,
++    },
++    spec: () => ({ model: 'test-model', maxTokens: 1024 }),
++    context: {
++      hardTokens: () => null,
++      estimateTokens: () => 100,
++      contextOverflow: () => false,
++    },
++    blobs: { intern: (b) => b },
++    worlds: { all: () => [], visible: () => [] },
++    onWorldFailed: () => {},
++    bus,
++    session,
++    store,
++    state,
++    log,
++  });
++
++  const runPromise = loop.run();
++  t.after(async () => {
++    loop.stop();
++    await runPromise;
++  });
++
++  async function sendEventAndWaitIdle(text = 'go') {
++    idlePromise = new Promise((resolve) => { idleResolve = resolve; });
++    const ev = store.append({
++      ts: new Date().toISOString(),
++      source: 'test',
++      origin: 'external',
++      text,
++    });
++    bus.push({ event: ev }, { trigger: 'flush' });
++    await idlePromise;
++  }
++
++  return { warnings, sendEventAndWaitIdle };
++}
++
++function makeCallResponse(id, calls, text) {
++  const res = createResponse(id, { model: 'test-model' });
++  res.status = 'completed';
++  res.output = calls.length > 0
++    ? calls.map((c, idx) => ({
++        type: 'function_call',
++        id: `fc_${id}_${idx}`,
++        call_id: c.callId,
++        name: c.name,
++        arguments: JSON.stringify(c.args ?? {}),
++        status: 'completed',
++      }))
++    : [{
++        type: 'message',
++        id: `msg_${id}`,
++        role: 'assistant',
++        status: 'completed',
++        content: [{ type: 'output_text', text: text ?? 'done', annotations: [] }],
++      }];
++  return res;
++}
++
++function makeAttempt(id, toolCallIntegrity) {
++  const meters = unknownMeters();
++  if (toolCallIntegrity !== undefined) {
++    meters.native = { robinRouting: { toolCallIntegrity } };
++  }
++  return {
++    id: `att_${id}`,
++    generationId: `gen_${id}`,
++    ordinal: 1,
++    origin: ORIGIN,
++    startedAt: new Date().toISOString(),
++    elapsedMs: 5,
++    requestId: null,
++    responseId: id,
++    outcome: 'completed',
++    status: 200,
++    serviceTier: null,
++    meters,
++    charges: [],
++  };
++}
++
++test('Synergy 1 (WSE-P1-05): foldCallOutput preserves plain-text first-line anchor within 160c without JSON regressions', () => {
++  assert.equal(FOLD_OUTPUT_MAX_CHARS, 160);
++
++  // 1) Plain-text Self-Evolution receipt preserves first line verbatim and stays <= 160 chars
++  const bodyLines = Array.from({ length: 40 }, (_, i) => `${i + 1}:a1|const value_${i} = ${i};`).join('\n');
++  const readReceipt = `READ src/app.mjs L1-120/480 (3.2KB, sha=1a2b3c)\n${bodyLines}`;
++  assert.ok(readReceipt.length > FOLD_THRESHOLD);
++  const foldedRead = foldCallOutput(readReceipt);
++  assert.ok(foldedRead.length <= 160, `foldedRead exceeded 160 chars: ${foldedRead.length}`);
++  assert.ok(foldedRead.startsWith('[result folded: '), foldedRead);
++  assert.ok(foldedRead.includes('READ src/app.mjs L1-120/480 (3.2KB, sha=1a2b3c)'), foldedRead);
++  assert.ok(foldedRead.includes('41 lines'), foldedRead);
++
++  // 2) Overlong (>120c) plain-text first line is cleanly capped while staying <= 160 chars
++  const longFirst = `SEARCH "veryLongIdentifier_${'x'.repeat(130)}" 12 hits in 4 files`;
++  const foldedLong = foldCallOutput(`${longFirst}\n${bodyLines}`);
++  assert.ok(foldedLong.length <= 160, `foldedLong exceeded 160 chars: ${foldedLong.length}`);
++  assert.ok(foldedLong.includes('SEARCH "veryLongIdentifier_'), foldedLong);
++  assert.ok(foldedLong.includes('…'), foldedLong);
++
++  // 3) Malformed '{' non-JSON output falls back to plain-text first-line anchor
++  const badJson = `{ malformed header from script output\n${bodyLines}`;
++  const foldedBadJson = foldCallOutput(badJson);
++  assert.ok(foldedBadJson.length <= 160);
++  assert.ok(foldedBadJson.includes('{ malformed header from script output'), foldedBadJson);
++  assert.ok(foldedBadJson.includes('41 lines'), foldedBadJson);
++
++  // 4) Blank/whitespace-only output omits empty first-line segment cleanly
++  const blankOutput = `${' '.repeat(40)}\n`.repeat(20);
++  const foldedBlank = foldCallOutput(blankOutput);
++  assert.ok(foldedBlank.length <= 160);
++  assert.equal(foldedBlank, `[result folded: ${blankOutput.length} chars | 21 lines]`);
++
++  // 5) Existing JSON receipts (code / results / version / logPath / type+ref) and [tool failed] zero regression
++  const jsonCode = JSON.stringify({
++    code: 0,
++    startLine: 10,
++    endLine: 50,
++    totalLines: 200,
++    version: 'v99',
++    logPath: '/tmp/run/logs/job-1.log',
++    body: 'x'.repeat(700),
++  });
++  const foldedJsonCode = foldCallOutput(jsonCode);
++  assert.ok(foldedJsonCode.length <= 160);
++  assert.match(foldedJsonCode, /ok\/code=0/);
++  assert.match(foldedJsonCode, /L10-50\/200/);
++  assert.match(foldedJsonCode, /version=v99/);
++  assert.match(foldedJsonCode, /logPath=\/tmp\/run\/logs\/job-1\.log/);
++
++  const jsonResults = JSON.stringify({
++    results: [{ ok: true }, { ok: false }, { ok: true }],
++    payload: 'y'.repeat(700),
++  });
++  assert.match(foldCallOutput(jsonResults), /ok=2\/3/);
++
++  const jsonMem = JSON.stringify({
++    type: 'note',
++    ref: 'mem:notes/arch',
++    text: 'z'.repeat(700),
++  });
++  assert.match(foldCallOutput(jsonMem), /note:mem:notes\/arch/);
++
++  const toolErr = `[tool failed] permission denied on /etc/shadow ${'a'.repeat(700)}`;
++  assert.match(foldCallOutput(toolErr), /failed: permission denied/);
++
++  // 6) rebuildTail applies foldCallOutput to > FOLD_THRESHOLD plain-text tool outputs
++  const tail = rebuildTail([
++    message('user', 'read app'),
++    functionCall('call_1', 'workspace_read', '{"paths":["src/app.mjs"]}'),
++    functionResult('call_1', readReceipt),
++  ], 10_000);
++  const outEntry = tail.find((e) => e.item.type === 'function_call_output');
++  assert.ok(outEntry && outEntry.item.type === 'function_call_output');
++  assert.equal(outEntry.item.output, foldedRead);
++});
++
++test('Synergy 2 (WSE-P1-07): MainLoop honors ToolDef.maxResultChars and defaults to LARGE_RESULT_WARN_CHARS', async (t) => {
++  assert.equal(LARGE_RESULT_WARN_CHARS, 16_000);
++
++  let step = 0;
++  const tools = [
++    {
++      name: 'workspace_read',
++      description: 'read with custom warn budget',
++      parameters: { type: 'object', properties: { size: { type: 'integer' } } },
++      tags: ['read'],
++      maxResultChars: 42_000,
++      handler: async (args) => 'R'.repeat(Number(args.size)),
++    },
++    {
++      name: 'legacy_tool',
++      description: 'legacy tool without maxResultChars',
++      parameters: { type: 'object', properties: { size: { type: 'integer' } } },
++      tags: ['read'],
++      handler: async (args) => 'L'.repeat(Number(args.size)),
++    },
++  ];
++
++  const { warnings, sendEventAndWaitIdle } = makeLoopHarness(t, {
++    tools,
++    llmRespond: async () => {
++      step++;
++      if (step === 1) {
++        return {
++          response: makeCallResponse('r1', [
++            { callId: 'c1', name: 'workspace_read', args: { size: 25_000 } },
++            { callId: 'c2', name: 'workspace_read', args: { size: 43_000 } },
++            { callId: 'c3', name: 'legacy_tool', args: { size: 17_000 } },
++          ]),
++          origin: ORIGIN,
++          attempts: [makeAttempt('r1')],
++        };
++      }
++      return {
++        response: makeCallResponse('r2', [], 'all checked'),
++        origin: ORIGIN,
++        attempts: [makeAttempt('r2')],
++      };
++    },
++  });
++
++  await sendEventAndWaitIdle('check warn limits');
++
++  const sizeWarns = warnings.filter((w) => w.msg === '工具回执过长,体积归 World 管');
++  assert.equal(sizeWarns.length, 2, `expected 2 warnings, got ${JSON.stringify(sizeWarns)}`);
++  assert.deepEqual(sizeWarns[0].data, { tool: 'workspace_read', chars: 43_000, limit: 42_000 });
++  assert.deepEqual(sizeWarns[1].data, { tool: 'legacy_tool', chars: 17_000, limit: 16_000 });
++});
++
++test('Synergy 3 (GW-02): MainLoop forwards ToolCallContext.integrity across runToolHandler, EagerDispatch, and outputTap post-stream prime', async (t) => {
++  const seen = [];
++  const tools = [
++    {
++      name: 'workspace_read',
++      description: 'read',
++      parameters: { type: 'object', properties: { tag: { type: 'string' } } },
++      tags: ['read'],
++      handler: async (args, ctx) => {
++        seen.push({
++          tool: 'workspace_read',
++          tag: args.tag,
++          hasOwnIntegrity: Object.hasOwn(ctx, 'integrity'),
++          integrity: ctx.integrity,
++        });
++        return 'ok';
++      },
++    },
++    {
++      name: 'workspace_edit',
++      description: 'edit',
++      parameters: { type: 'object', properties: { tag: { type: 'string' } } },
++      tags: ['write'],
++      handler: async (args, ctx) => {
++        seen.push({
++          tool: 'workspace_edit',
++          tag: args.tag,
++          hasOwnIntegrity: Object.hasOwn(ctx, 'integrity'),
++          integrity: ctx.integrity,
++        });
++        return 'ok';
++      },
++    },
++  ];
++
++  // Part A: No outputTap — covers single call (runToolHandler) and multi-call (EagerDispatch created post-response)
++  let turnStep = 0;
++  const noTap = makeLoopHarness(t, {
++    tools,
++    llmRespond: async () => {
++      turnStep++;
++      if (turnStep === 1) {
++        return {
++          response: makeCallResponse('nt1', [{ callId: 'nt_c1', name: 'workspace_edit', args: { tag: 'single-resynced' } }]),
++          origin: ORIGIN,
++          attempts: [makeAttempt('nt1', 'resynced')],
++        };
++      }
++      if (turnStep === 2) {
++        return {
++          response: makeCallResponse('nt2', [{ callId: 'nt_c2', name: 'workspace_edit', args: { tag: 'single-clean' } }]),
++          origin: ORIGIN,
++          attempts: [makeAttempt('nt2', 'clean')],
++        };
++      }
++      if (turnStep === 3) {
++        return {
++          response: makeCallResponse('nt3', [{ callId: 'nt_c3', name: 'workspace_edit', args: { tag: 'single-absent' } }]),
++          origin: ORIGIN,
++          attempts: [makeAttempt('nt3', undefined)],
++        };
++      }
++      if (turnStep === 4) {
++        return {
++          response: makeCallResponse('nt4', [
++            { callId: 'nt_c4a', name: 'workspace_read', args: { tag: 'multi-resynced-1' } },
++            { callId: 'nt_c4b', name: 'workspace_edit', args: { tag: 'multi-resynced-2' } },
++          ]),
++          origin: ORIGIN,
++          attempts: [makeAttempt('nt4', 'resynced')],
++        };
++      }
++      return {
++        response: makeCallResponse('nt5', [], 'finished'),
++        origin: ORIGIN,
++        attempts: [makeAttempt('nt5', 'clean')],
++      };
++    },
++  });
++
++  await noTap.sendEventAndWaitIdle('run no-tap paths');
++
++  // Part B: With outputTap — eager created BEFORE stream; call 1 completes in stream (boundary: no turnIntegrity yet),
++  // call 2 is held back until final response (GW-02 prefix mutation stops eager emit) and must receive integrity: 'resynced' via eager.prime(calls).
++  let tapStep = 0;
++  const withTap = makeLoopHarness(t, {
++    tools,
++    outputTap: { onEvent: () => {} },
++    llmRespond: async (_req, opts) => {
++      tapStep++;
++      if (tapStep === 1) {
++        opts?.onEvent?.({
++          type: 'response.output_item.done',
++          output_index: 0,
++          item: {
++            type: 'function_call',
++            id: 'fc_tap_1',
++            call_id: 'tap_c1',
++            name: 'workspace_read',
++            arguments: JSON.stringify({ tag: 'streamed-pre-resync' }),
++            status: 'completed',
++          },
++        });
++        // Allow microtask queue to run the streamed eager call before response settles (mirrors real streaming)
++        await new Promise((r) => setTimeout(r, 15));
++        return {
++          response: makeCallResponse('wt1', [
++            { callId: 'tap_c1', name: 'workspace_read', args: { tag: 'streamed-pre-resync' } },
++            { callId: 'tap_c2', name: 'workspace_edit', args: { tag: 'post-stream-resynced' } },
++          ]),
++          origin: ORIGIN,
++          attempts: [makeAttempt('wt1', 'resynced')],
++        };
++      }
++      return {
++        response: makeCallResponse('wt2', [], 'done'),
++        origin: ORIGIN,
++        attempts: [makeAttempt('wt2', 'clean')],
++      };
++    },
++  });
++
++  await withTap.sendEventAndWaitIdle('run outputTap resync boundary');
++
++  assert.deepEqual(seen, [
++    { tool: 'workspace_edit', tag: 'single-resynced', hasOwnIntegrity: true, integrity: 'resynced' },
++    { tool: 'workspace_edit', tag: 'single-clean', hasOwnIntegrity: true, integrity: 'clean' },
++    { tool: 'workspace_edit', tag: 'single-absent', hasOwnIntegrity: false, integrity: undefined },
++    { tool: 'workspace_read', tag: 'multi-resynced-1', hasOwnIntegrity: true, integrity: 'resynced' },
++    { tool: 'workspace_edit', tag: 'multi-resynced-2', hasOwnIntegrity: true, integrity: 'resynced' },
++    { tool: 'workspace_read', tag: 'streamed-pre-resync', hasOwnIntegrity: false, integrity: undefined },
++    { tool: 'workspace_edit', tag: 'post-stream-resynced', hasOwnIntegrity: true, integrity: 'resynced' },
++  ]);
++
++  // Verify types.ts surface declarations for ToolCallContext.integrity & ToolDef.maxResultChars
++  const typesSrc = readFileSync(new URL('../src/core/types.ts', import.meta.url), 'utf8');
++  assert.match(typesSrc, /integrity\?:\s*'clean'\s*\|\s*'resynced';/);
++  assert.match(typesSrc, /maxResultChars\?:\s*number;/);
++});
