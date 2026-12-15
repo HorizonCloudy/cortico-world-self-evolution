@@ -154,7 +154,11 @@ async function runSteps(steps, baseCwd, opts) {
 
     if (res.status === 'running') {
       const partial = await readLogView(res.logPath, Math.min(outputBudget, 4096), { headRatio: 0 });
+      const remaining = parsed.slice(i + 1);
       const lines = [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (step ${i + 1}/${parsed.length} ${st.label}, running >${fmtSec(waitSec)}, will auto-wake on exit)`), `log: ${res.logPath}`];
+      if (remaining.length) {
+        lines.push(`remaining steps not started (${remaining.length}): ${remaining.map((s, k) => `${i + 2 + k}:${s.label}`).join(', ')}`);
+      }
       for (const r of done) lines.push(`=== ${r.label} (exit=${r.exitLabel}, ${fmtDur(r.durationMs)}${r.encoding === 'gb18030' ? ', [gb18030]' : ''}) ===${r.text ? `\n${r.text}` : ''}`);
       if (partial.text) lines.push(`=== ${st.label} (running) ===\n${partial.text}`);
       return lines.join('\n');

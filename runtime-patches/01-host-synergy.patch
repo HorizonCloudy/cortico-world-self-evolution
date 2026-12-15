@@ -136,11 +136,11 @@ index dfbe813..f86a408 100644
    handler: (args: Record<string, unknown>, ctx: ToolCallContext) => Promise<string | ToolOutcome>;
  }
  
-diff --git a/test/w395-host-synergy.test.mjs b/test/w395-host-synergy.test.mjs
+diff --git a/test/host-synergy.test.mjs b/test/host-synergy.test.mjs
 new file mode 100644
 index 0000000..6263031
 --- /dev/null
-+++ b/test/w395-host-synergy.test.mjs
++++ b/test/host-synergy.test.mjs
 @@ -0,0 +1,420 @@
 +import assert from 'node:assert/strict';
 +import { mkdtempSync, readFileSync, rmSync } from 'node:fs';

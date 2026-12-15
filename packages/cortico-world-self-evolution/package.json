@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "license": "MIT",
   "type": "module",
   "description": "Ergonomics-first Self Evolution workspace World for Cortico (workspace_read/edit/write/search/run/job, 10s soft-timeout auto-background, persistent REPL sessions, preimage rollback CLI)",
@@ -30,7 +30,7 @@
   "cortico": {
     "kind": "world",
     "api": 6,
-    "displayName": "自我进化 (Self Evolution)",
+    "displayName": "自我进化 · 工具",
     "describe": "describe.json",
     "tags": [
       "apps",
@@ -38,11 +38,11 @@
     ],
     "locales": {
       "zh": {
-        "displayName": "自我进化 (Self Evolution)",
+        "displayName": "自我进化 · 工具",
         "description": "以顺手为第一原则的宿主机工作区 World：行哈希锚点编辑、#symbol 切片、10 秒软超时自动转后台、常驻 REPL 会话、写后语法门禁与 preimage 原子回滚。"
       },
       "en": {
-        "displayName": "Self Evolution",
+        "displayName": "Self Evolution · Tools",
         "description": "Ergonomics-first host workspace World for Cortico: N:hh| line-hash edits, #symbol slices, 10s auto-backgrounding, persistent REPL sessions, post-write syntax gate, and atomic preimage rollback."
       }
     },

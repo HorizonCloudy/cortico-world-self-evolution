@@ -389,3 +389,198 @@ test('systemd-service jobs persist timeoutMs across JobManager.dispose() reload 
   assert.equal(gapView.signal, 'SIGKILL');
   assert.equal((await inspectSystemdService(gapBg.unit))?.state, 'missing');
 });
+
+test('surviving systemd-service watcher emits single done event via injectable probes and cleans timers on dispose', async t => {
+  const stateDir = makeTempDir(t);
+  const jobsDir = join(stateDir, 'jobs');
+  const logsDir = join(stateDir, 'logs');
+  mkdirSync(jobsDir, { recursive: true });
+  mkdirSync(logsDir, { recursive: true });
+
+  // 1) Natural exit after reload triggers onEvent exactly once and cleans up unit
+  const log1 = join(logsDir, 'j1-stub11.log');
+  await writeFile(log1, 'stub-running\n', 'utf8');
+  await writeFile(join(jobsDir, 'j1-stub11.json'), JSON.stringify({
+    id: 'j1-stub11',
+    pid: 9999998,
+    backend: 'systemd-service',
+    unit: 'wse-j1-stub11.service',
+    logPath: log1,
+    status: 'running',
+    startedAt: Date.now() - 100,
+  }, null, 2));
+
+  let state1 = 'running';
+  let cleanupCalls = 0;
+  const events1 = [];
+  const jm1 = new JobManager({
+    stateDir,
+    pollMs: 15,
+    onEvent: rec => events1.push(rec),
+    inspectServiceSync: () => ({ state: state1, pid: 9999998, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    inspectService: async () => (state1 === 'running'
+      ? { state: 'running', pid: 9999998, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }
+      : { state: 'exited', pid: 0, code: 5, signal: null, reason: null, startTimestampMonotonic: 1000, exitTimestampMonotonic: 51000 }),
+    cleanupService: async () => { cleanupCalls++; return true; },
+    killTree: async () => true,
+  });
+  t.after(() => jm1.dispose());
+
+  await sleep(45);
+  assert.equal(events1.length, 0);
+  state1 = 'exited';
+  for (let i = 0; i < 40 && events1.length === 0; i++) await sleep(15);
+  await sleep(60);
+  assert.equal(events1.length, 1, 'done event must fire exactly once');
+  assert.equal(events1[0].id, 'j1-stub11');
+  assert.equal(events1[0].status, 'done');
+  assert.equal(events1[0].code, 5);
+  assert.equal(cleanupCalls, 1);
+  assert.equal(JSON.parse(await readFile(join(jobsDir, 'j1-stub11.json'), 'utf8')).status, 'done');
+
+  // 2) dispose() stops watcher cleanly without firing done or leaking polling timers
+  await rm(join(jobsDir, 'j1-stub11.json'));
+  const log2 = join(logsDir, 'j2-stub22.log');
+  await writeFile(log2, '', 'utf8');
+  await writeFile(join(jobsDir, 'j2-stub22.json'), JSON.stringify({
+    id: 'j2-stub22',
+    pid: 9999997,
+    backend: 'systemd-service',
+    unit: 'wse-j2-stub22.service',
+    logPath: log2,
+    status: 'running',
+    startedAt: Date.now(),
+  }, null, 2));
+
+  let polls = 0;
+  const events2 = [];
+  const jm2 = new JobManager({
+    stateDir,
+    pollMs: 15,
+    onEvent: rec => events2.push(rec),
+    inspectServiceSync: () => ({ state: 'running', pid: 9999997, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    inspectService: async () => { polls++; return { state: 'running', pid: 9999997, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }; },
+    cleanupService: async () => true,
+    killTree: async () => true,
+  });
+  for (let i = 0; i < 20 && polls === 0; i++) await sleep(10);
+  assert.ok(polls >= 1);
+  await jm2.dispose();
+  const pollsAtDispose = polls;
+  await sleep(75);
+  assert.equal(polls, pollsAtDispose, 'poll timer must stop cleanly after dispose()');
+  assert.equal(events2.length, 0);
+
+  // 3) cancel() on recovered job kills unit and suppresses done notification
+  let killedUnits = [];
+  const jm3 = new JobManager({
+    stateDir,
+    pollMs: 20,
+    onEvent: rec => events2.push(rec),
+    inspectServiceSync: () => ({ state: 'running', pid: 9999997, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    inspectService: async () => ({ state: 'running', pid: 9999997, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    cleanupService: async () => true,
+    killTree: async (_pid, opts) => { killedUnits.push(opts?.unit); return true; },
+  });
+  t.after(() => jm3.dispose());
+  const canView = await jm3.cancel('j2-stub22');
+  assert.equal(canView.status, 'cancelled');
+  assert.deepEqual(killedUnits, ['wse-j2-stub22.service']);
+  await sleep(50);
+  assert.equal(events2.length, 0);
+
+  // 4) Active wait() on recovered job suppresses duplicate onEvent notification
+  await rm(join(jobsDir, 'j2-stub22.json'));
+  const log4 = join(logsDir, 'j4-stub44.log');
+  await writeFile(log4, '', 'utf8');
+  await writeFile(join(jobsDir, 'j4-stub44.json'), JSON.stringify({
+    id: 'j4-stub44',
+    pid: 9999996,
+    backend: 'systemd-service',
+    unit: 'wse-j4-stub44.service',
+    logPath: log4,
+    status: 'running',
+    startedAt: Date.now(),
+  }, null, 2));
+  let state4 = 'running';
+  const events4 = [];
+  const jm4 = new JobManager({
+    stateDir,
+    pollMs: 15,
+    onEvent: rec => events4.push(rec),
+    inspectServiceSync: () => ({ state: 'running', pid: 9999996, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    inspectService: async () => (state4 === 'running'
+      ? { state: 'running', pid: 9999996, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }
+      : { state: 'exited', pid: 0, code: 0, signal: null, reason: null, startTimestampMonotonic: 1000, exitTimestampMonotonic: 2000 }),
+    cleanupService: async () => true,
+    killTree: async () => true,
+  });
+  t.after(() => jm4.dispose());
+  setTimeout(() => { state4 = 'exited'; }, 35);
+  const waited4 = await jm4.wait('j4-stub44', { waitSec: 3 });
+  assert.equal(waited4.status, 'done');
+  assert.equal(waited4.code, 0);
+  await sleep(45);
+  assert.equal(events4.length, 0, 'wait() active waiter must suppress duplicate onEvent');
+
+  // 5) timeoutMs on recovered job fires timeout + single onEvent even without wait()
+  await rm(join(jobsDir, 'j4-stub44.json'));
+  const log5 = join(logsDir, 'j5-stub55.log');
+  await writeFile(log5, '', 'utf8');
+  await writeFile(join(jobsDir, 'j5-stub55.json'), JSON.stringify({
+    id: 'j5-stub55',
+    pid: 9999995,
+    backend: 'systemd-service',
+    unit: 'wse-j5-stub55.service',
+    logPath: log5,
+    status: 'running',
+    startedAt: Date.now(),
+    timeoutMs: 45,
+  }, null, 2));
+  const events5 = [];
+  const jm5 = new JobManager({
+    stateDir,
+    pollMs: 15,
+    onEvent: rec => events5.push(rec),
+    inspectServiceSync: () => ({ state: 'running', pid: 9999995, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    inspectService: async () => ({ state: 'running', pid: 9999995, code: null, signal: null, reason: null, startTimestampMonotonic: 0, exitTimestampMonotonic: 0 }),
+    cleanupService: async () => true,
+    killTree: async () => true,
+  });
+  t.after(() => jm5.dispose());
+  for (let i = 0; i < 40 && events5.length === 0; i++) await sleep(15);
+  await sleep(45);
+  assert.equal(events5.length, 1);
+  assert.equal(events5[0].reason, 'timeout');
+  assert.equal(events5[0].signal, 'SIGKILL');
+});
+
+test('surviving systemd-service jobs fire onEvent on natural exit after real dispose() reload', async t => {
+  if (!(await probeSystemdService())) return;
+
+  const stateDir = makeTempDir(t);
+  const jm1 = new JobManager({ stateDir });
+  t.after(() => jm1.dispose({ cancelAll: true }));
+
+  const bg = await jm1.runWithWait({
+    script: 'sleep 0.25; echo REAL_SURVIVE_WAKE; exit 11',
+    waitSec: 0,
+    useScope: true,
+  });
+  t.after(() => cleanupSystemdService(bg.unit));
+  await jm1.dispose();
+
+  const events = [];
+  const jm2 = new JobManager({ stateDir, onEvent: rec => events.push(rec) });
+  t.after(() => jm2.dispose({ cancelAll: true }));
+
+  for (let i = 0; i < 60 && events.length === 0; i++) await sleep(25);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].id, bg.id);
+  assert.equal(events[0].status, 'done');
+  assert.equal(events[0].code, 11);
+  assert.equal((await inspectSystemdService(bg.unit))?.state, 'missing');
+
+  await sleep(120);
+  assert.equal(events.length, 1);
+});

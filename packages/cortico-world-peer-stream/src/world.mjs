@@ -586,7 +586,7 @@ export class PeerStreamWorld {
     const active = snap?.activeTask;
     const running = Boolean(this.server && this.boundAddress);
     return {
-      label: 'Peer Stream',
+      label: zh ? '自我进化 · 反向汇报' : 'Self Evolution · Reverse Report',
       lamps: [{
         label: zh ? '回环桥' : 'Loopback Bridge',
         state: running ? 'online' : 'offline',
@@ -605,7 +605,7 @@ export class PeerStreamWorld {
       config: [peerConfigGroup(zh)],
       promptDocs: [{
         key: 'worlds.peer-stream.envPrompt',
-        title: zh ? 'Peer Stream · 环境提示词' : 'Peer Stream · Environment Prompt',
+        title: zh ? '自我进化 · 反向汇报 · 环境提示词' : 'Self Evolution · Reverse Report · Environment Prompt',
         description: zh
           ? '向副事件流模型注入静态回报纪律与四元组栅栏约束（动态状态由尾帧 gauge 承载）。'
           : 'Injects static peer_report usage and 4-tuple fence rules (volatile state moves to tail gauge).',
@@ -1173,7 +1173,7 @@ export class PeerStreamWorld {
 
 export default {
   id: ID,
-  label: 'Peer Stream',
+  label: '自我进化 · 反向汇报',
   defaults,
   preflight(ctx) {
     resolveSettings(ctx);

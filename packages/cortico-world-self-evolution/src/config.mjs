@@ -12,10 +12,20 @@ export const DEFAULT_JOB_WAIT_SEC = 120;
 const TOGGLES = Object.freeze({ read: 'allowRead', write: 'allowWrite', execute: 'allowExecute' });
 const boolOpt = (v, k) => { if (typeof v !== 'boolean') throw new TypeError(`${k} must be a boolean`); return v; };
 
+const V2_KEYS = ['mode', 'allowShell', 'allowExec', 'sandbox', 'sandboxMode', 'allowSkills', 'applyGate', 'workspaceRoot', 'allowedRoots'];
+
+export function legacyConfigKeys(ctx) {
+  const has = key => Object.hasOwn(ctx ?? {}, key) || Object.hasOwn(ctx?.cfg ?? {}, key);
+  const keys = V2_KEYS.filter(has);
+  // allowWrite is shared with 3.x and appears in defaults(). It cannot identify 2.x alone.
+  if (keys.length && has('allowWrite')) keys.push('allowWrite');
+  return keys;
+}
+
 /** Return default World configuration section for Cortico assembly. */
 export function defaults() {
   return {
-    enabled: false, root: '', stateDir: '', envDir: '', withHash: true,
+    enabled: false, root: '', stateDir: '', envDir: '', withHash: true, strictCritical: true,
     maxLogBytes: DEFAULT_MAX_LOG_BYTES, defaultWaitSec: DEFAULT_WAIT_SEC,
     loginShell: true, useScope: true, allowRead: true, allowWrite: true, allowExecute: true, permissions: [...PERMS],
   };
@@ -42,6 +52,7 @@ export function parseConfig(input = {}) {
   const dataDir = ctx.dataDir ? resolvePath(process.cwd(), ctx.dataDir) : '';
 
   const withHash = boolOpt(pick('withHash', true), 'withHash');
+  const strictCritical = boolOpt(pick('strictCritical', true), 'strictCritical');
   const loginShell = boolOpt(pick('loginShell', true), 'loginShell');
   const useScope = boolOpt(pick('useScope', true), 'useScope');
   const maxLogBytes = pick('maxLogBytes', DEFAULT_MAX_LOG_BYTES);
@@ -63,6 +74,6 @@ export function parseConfig(input = {}) {
 
   return Object.freeze({
     id: ID, rootDir, stateDir, envDir, dataDir,
-    withHash, maxLogBytes, defaultWaitSec, defaultTimeoutSec: rawTimeout, loginShell, useScope, permissions,
+    withHash, strictCritical, maxLogBytes, defaultWaitSec, defaultTimeoutSec: rawTimeout, loginShell, useScope, permissions,
   });
 }

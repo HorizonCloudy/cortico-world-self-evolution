@@ -833,10 +833,10 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     );
     assert.equal(
       renderPeerGauge(
-        { activeTask: { taskId: 'w530', assignmentRev: 5, hop: 2, maxHops: 10, epoch: 3 }, unreadSteerCount: 1 },
+        { activeTask: { taskId: 'sample', assignmentRev: 5, hop: 2, maxHops: 10, epoch: 3 }, unreadSteerCount: 1 },
         { bgJobs: [{ id: 'j1' }] },
       ),
-      '<!-- gauge: peer=w530(rev=5,hop=2/10,epoch=3,steers=1) bgJobs=1(j1) -->',
+      '<!-- gauge: peer=sample(rev=5,hop=2/10,epoch=3,steers=1) bgJobs=1(j1) -->',
     );
   });
 
@@ -899,7 +899,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     // 2. dispatch send --to workerA
     const sendRes = await runSubprocess(DISPATCH_SCRIPT, [
       'send', '--to', 'workerA',
-      '--task', 'w530-smoke',
+      '--task', 'sample-smoke',
       '--goal', 'Verify dispatch CLI compat',
       '--text', 'Execute smoke test',
       '--targets-file', targetsFile,
@@ -911,13 +911,13 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     assert.equal(sendObj.ok, true);
     assert.equal(sendObj.event.epoch, 1);
     assert.equal(sendObj.postStatus.idle, false);
-    assert.equal(sendObj.postStatus.taskId, 'w530-smoke');
+    assert.equal(sendObj.postStatus.taskId, 'sample-smoke');
     assert.ok(sendObj.postStatus.raw.includes('assignmentRev=1'));
 
     // 3. dispatch steer --to workerA
     const steerRes = await runSubprocess(DISPATCH_SCRIPT, [
       'steer', '--to', 'workerA',
-      '--task', 'w530-smoke',
+      '--task', 'sample-smoke',
       '--text', 'Proceed to hop 2',
       '--targets-file', targetsFile,
       '--episodes-file', episodesFile,
@@ -935,7 +935,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
       CLI_PATH, 'report',
       '--url', baseUrl,
       '--token-file', tokenFile,
-      '--task-id', 'w530-smoke',
+      '--task-id', 'sample-smoke',
       '--status', 'progress',
       '--assignment-rev', '2',
       '--epoch', '1',
@@ -952,7 +952,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     // 5. dispatch cancel --to workerA
     const cancelRes = await runSubprocess(DISPATCH_SCRIPT, [
       'cancel', '--to', 'workerA',
-      '--task', 'w530-smoke',
+      '--task', 'sample-smoke',
       '--text', 'Smoke finished',
       '--targets-file', targetsFile,
       '--episodes-file', episodesFile,

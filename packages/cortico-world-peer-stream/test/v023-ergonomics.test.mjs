@@ -104,9 +104,9 @@ describe('peer-stream v0.2.3 ergonomics', () => {
   it('formats round, phaseAge, running tools, lastReport=progress, and awaiting_async in compact status', () => {
     const line = formatCompactStatus({
       epoch: 18,
-      activeTaskId: 'w366-demo',
+      activeTaskId: 'status-demo',
       activeTask: {
-        taskId: 'w366-demo',
+        taskId: 'status-demo',
         status: 'running',
         hop: 2,
         maxHops: 8,
@@ -125,7 +125,7 @@ describe('peer-stream v0.2.3 ergonomics', () => {
       awaitingAsync: true,
     });
 
-    assert.ok(line.includes('task=w366-demo'));
+    assert.ok(line.includes('task=status-demo'));
     assert.ok(line.includes('status=running(awaiting_async)'));
     assert.ok(line.includes('phase=tools'));
     assert.ok(line.includes('hop=2/8'));

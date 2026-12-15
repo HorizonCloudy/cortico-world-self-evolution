@@ -1,0 +1,75 @@
+{
+  "tools": [
+    {
+      "name": "world_operator",
+      "description": "On-demand dynamic World operator bridge: discover (catalog), mount, call, one-shot exec, unmount, or inspect status without mutating top-level tools.",
+      "tags": [
+        "read",
+        "act"
+      ],
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "catalog",
+              "mount",
+              "call",
+              "exec",
+              "unmount",
+              "status"
+            ],
+            "description": "Operation to run."
+          },
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "Target World ID."
+          },
+          "tool": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "Sub-tool name."
+          },
+          "args": {
+            "type": "object",
+            "description": "Sub-tool arguments."
+          },
+          "ttlMs": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "Idle TTL override (ms)."
+          },
+          "force": {
+            "type": "boolean",
+            "description": "Force abort on unmount."
+          },
+          "config": {
+            "type": "object",
+            "description": "Per-mount config overrides."
+          }
+        }
+      },
+      "summary": {
+        "zh": "按需发现、挂载、调用、单次闭环执行与卸载可选动态 World 算子。",
+        "en": "Discover, mount, call, one-shot exec, and unmount optional dynamic World operators on demand."
+      }
+    }
+  ],
+  "events": [],
+  "prompts": [
+    {
+      "key": "worlds.world-operator.envPrompt",
+      "title": "自我进化 · 经验包 · 环境提示词",
+      "role": "envPrompt",
+      "content": "按需算子桥 `world_operator`（将可选重型能力延后按需加载，用完即卸）：\n- 多步：`catalog` 查目录 → `mount(id)` 挂载并读子工具签名与经验卡 → `call(id, tool, args)` 调用 → 用完 `unmount(id)`。\n- 单步：可用 `exec(id, tool, args)` 一次闭环并自动卸载。\n- 边界：严禁猜测未挂载工具或无视经验卡禁忌；核心/通道 World 禁止卸载；失败按 `errorCode`/`nextAction` 处理。\n可用算子：{{operator.catalog}}\n"
+    }
+  ]
+}

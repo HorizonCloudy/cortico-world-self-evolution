@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { readFile, stat } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, open, readFile, rmdir, stat, unlink } from 'node:fs/promises';
 import * as nodeModule from 'node:module';
-import { basename, extname } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_MS = 3000;
@@ -10,10 +11,20 @@ const MAX_CONCURRENCY = 4;
 const PY_CHECK = 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1])';
 const PY_XML_CHECK = 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])';
 const PY_TOML_CHECK = 'import sys, tomllib; tomllib.load(open(sys.argv[1], "rb"))';
-const PY_YAML_CHECK = 'import sys\ntry:\n import yaml\nexcept ImportError:\n sys.exit(0)\nwith open(sys.argv[1], encoding="utf-8") as f:\n list(yaml.safe_load_all(f))';
+const PY_YAML_CHECK = 'import sys, yaml\nwith open(sys.argv[1], encoding="utf-8") as f:\n list(yaml.safe_load_all(f))';
 const NODE_ESM_ERR = /Cannot use import statement outside a module|Unexpected token 'export'|await is only valid in async functions|Failed to load the ES module:/;
-const TS_EXTS = new Set(['.ts', '.mts', '.cts']);
-const SUPPORTED_EXTS = new Set(['.json', '.mjs', '.cjs', '.js', '.ts', '.mts', '.cts', '.py', '.sh', '.xml', '.toml', '.yaml', '.yml']);
+const PY_CHECKS = { '.py': PY_CHECK, '.xml': PY_XML_CHECK, '.toml': PY_TOML_CHECK, '.yaml': PY_YAML_CHECK, '.yml': PY_YAML_CHECK };
+const CHECKERS = {
+  '.json': 'json', '.ts': 'typescript', '.mts': 'typescript', '.cts': 'typescript',
+  '.js': 'node', '.mjs': 'node', '.cjs': 'node', '.sh': 'bash',
+  ...Object.fromEntries(Object.keys(PY_CHECKS).map(ext => [ext, 'python3'])),
+};
+const skipped = (checker, reason) => ({ status: 'skipped', checker, reason });
+const ok = checker => ({ status: 'ok', checker });
+const failed = (checker, diagnostic) => diagnostic
+  ? { status: 'error', checker, diagnostic }
+  : skipped(checker, 'checker-failed');
+
 let activeSlots = 0;
 const waitQueue = [];
 
@@ -105,77 +116,122 @@ function formatStructuredPyError(stderr) {
   return compact(yamlMsg || last);
 }
 
-function checkTypeScript(src, targetPath) {
-  if (typeof nodeModule.stripTypeScriptTypes !== 'function') return null;
-  try {
-    nodeModule.stripTypeScriptTypes(src, { mode: 'transform', sourceUrl: basename(targetPath) });
-    return null;
-  } catch (err) {
-    const stack = String(err?.stack ?? '');
-    return formatNodeError(stack) ?? compact(err?.message ?? 'Invalid TypeScript syntax');
-  }
-}
-
 function execCheck(cmd, args, { stdin, signal, timeoutMs = TIMEOUT_MS } = {}) {
   return new Promise(resolve => {
     let child;
     try {
       child = execFile(cmd, args, { timeout: timeoutMs, killSignal: 'SIGKILL', signal, maxBuffer: 256 * 1024, windowsHide: true },
         (err, _out, stderr) => {
-          if (!err) return resolve({ ok: true, stderr: '' });
-          if (err.code === 'ENOENT' || err.killed || err.signal || err.name === 'AbortError' || err.code === 'ABORT_ERR' || signal?.aborted) {
-            return resolve({ skipped: true, stderr: '' });
-          }
-          resolve({ ok: false, stderr: String(stderr || err.message || '') });
+          if (!err) return resolve({ ok: true });
+          if (signal?.aborted || err.code === 'ABORT_ERR') return resolve({ reason: 'aborted' });
+          if (err.killed || err.signal) return resolve({ reason: err.killed ? 'timeout' : 'interrupted' });
+          if (typeof err.code === 'string') return resolve({ reason: err.syscall?.startsWith('spawn') ? 'checker-unavailable' : 'checker-failed' });
+          resolve({ stderr: String(stderr || err.message || '') });
         });
-    } catch { return resolve({ skipped: true, stderr: '' }); }
+    } catch { return resolve({ reason: 'checker-unavailable' }); }
     if (stdin !== undefined && child.stdin) { child.stdin.on('error', () => {}); child.stdin.end(stdin); }
   });
 }
 
-/** Check syntax of a written file; returns a compact single-line diagnostic or null. */
-export async function checkSyntax(targetPath, text, signal, { bins = {}, timeoutMs = TIMEOUT_MS } = {}) {
-  if (typeof targetPath !== 'string' || !targetPath || signal?.aborted) return null;
+function formatShellError(stderr, targetPath) {
+  const m = stderr.match(/: line (\d+):\s*(.+)/);
+  const fallback = stderr.replaceAll(`${targetPath}:`, '').replaceAll(targetPath, basename(targetPath));
+  return compact(m ? `L${m[1]}:1 ${m[2]}` : fallback);
+}
+
+/** Only an executed check can return ok. Skips carry a reason, errors a compact diagnostic. */
+export async function checkSyntaxDetailed(targetPath, text, signal, { bins = {}, timeoutMs = TIMEOUT_MS } = {}) {
+  if (typeof targetPath !== 'string' || !targetPath) return skipped(null, 'invalid-path');
   const ext = extname(targetPath).toLowerCase();
-  if (!SUPPORTED_EXTS.has(ext)) return null;
+  const checker = CHECKERS[ext];
+  if (!checker) return skipped(null, 'unsupported-extension');
+  if (signal?.aborted) return skipped(checker, 'aborted');
   let src = text;
   if (typeof src !== 'string') {
     const st = await stat(targetPath).catch(() => null);
-    if (!st?.isFile() || st.size > MAX_BYTES) return null;
+    if (!st?.isFile()) return skipped(checker, 'unreadable');
+    if (st.size > MAX_BYTES) return skipped(checker, 'too-large');
     src = await readFile(targetPath, 'utf8').catch(() => null);
-    if (typeof src !== 'string') return null;
+    if (src === null) return skipped(checker, 'unreadable');
+    if (signal?.aborted) return skipped(checker, 'aborted');
   }
-  if (Buffer.byteLength(src, 'utf8') > MAX_BYTES || signal?.aborted) return null;
-  if (ext === '.json') {
-    try { JSON.parse(src); return null; } catch (err) { return formatJsonError(err, src); }
+  if (Buffer.byteLength(src, 'utf8') > MAX_BYTES) return skipped(checker, 'too-large');
+  if (checker === 'json') {
+    try { JSON.parse(src); return ok(checker); } catch (err) { return failed(checker, formatJsonError(err, src)); }
   }
-  if (TS_EXTS.has(ext)) {
-    return checkTypeScript(src, targetPath);
+  if (checker === 'typescript') {
+    if (typeof nodeModule.stripTypeScriptTypes !== 'function') return skipped(checker, 'checker-unavailable');
+    try {
+      nodeModule.stripTypeScriptTypes(src, { mode: 'transform', sourceUrl: basename(targetPath) });
+      return ok(checker);
+    } catch (err) {
+      return failed(checker, formatNodeError(String(err?.stack ?? '')) ?? compact(err?.message ?? 'Invalid TypeScript syntax'));
+    }
   }
-  if (!(await acquireSlot(signal))) return null;
+  if (!(await acquireSlot(signal))) return skipped(checker, 'aborted');
   try {
-    if (ext === '.py') {
-      const res = await execCheck(bins.python3 ?? 'python3', ['-c', PY_CHECK, targetPath], { signal, timeoutMs });
-      return res.skipped || res.ok ? null : formatPyError(res.stderr, src);
+    const bin = bins[checker] ?? checker;
+    const args = checker === 'python3' ? ['-c', PY_CHECKS[ext], targetPath]
+      : [checker === 'bash' ? '-n' : '--check', targetPath];
+    let res = await execCheck(bin, args, { signal, timeoutMs });
+    if (ext === '.js' && res.stderr && NODE_ESM_ERR.test(res.stderr)) {
+      res = await execCheck(bin, ['--input-type=module', '--check'], { stdin: src, signal, timeoutMs });
     }
-    if (ext === '.xml' || ext === '.toml' || ext === '.yaml' || ext === '.yml') {
-      const code = ext === '.xml' ? PY_XML_CHECK : (ext === '.toml' ? PY_TOML_CHECK : PY_YAML_CHECK);
-      const res = await execCheck(bins.python3 ?? 'python3', ['-c', code, targetPath], { signal, timeoutMs });
-      return res.skipped || res.ok ? null : formatStructuredPyError(res.stderr);
+    if (res.reason) return skipped(checker, res.reason);
+    if (res.ok) return ok(checker);
+    if (checker === 'python3') {
+      if (/^(?:ModuleNotFoundError|ImportError):/m.test(res.stderr)) return skipped(checker, 'checker-unavailable');
+      return failed(checker, ext === '.py' ? formatPyError(res.stderr, src) : formatStructuredPyError(res.stderr));
     }
-    if (ext === '.sh') {
-      const res = await execCheck(bins.bash ?? 'bash', ['-n', targetPath], { signal, timeoutMs });
-      if (res.skipped || res.ok) return null;
-      const m = res.stderr.match(/: line (\d+):\s*(.+)/);
-      const fallback = res.stderr.replaceAll(`${targetPath}:`, '').replaceAll(targetPath, basename(targetPath));
-      return compact(m ? `L${m[1]}:1 ${m[2]}` : fallback);
-    }
-    const nodeBin = bins.node ?? 'node';
-    let res = await execCheck(nodeBin, ['--check', targetPath], { signal, timeoutMs });
-    if (res.skipped) return null;
-    if (ext === '.js' && !res.ok && NODE_ESM_ERR.test(res.stderr)) {
-      res = await execCheck(nodeBin, ['--input-type=module', '--check'], { stdin: src, signal, timeoutMs });
-    }
-    return res.skipped || res.ok ? null : formatNodeError(res.stderr);
+    return failed(checker, checker === 'bash' ? formatShellError(res.stderr, targetPath) : formatNodeError(res.stderr));
   } finally { releaseSlot(); }
+}
+
+export async function checkSyntax(targetPath, text, signal, opts = {}) {
+  return (await checkSyntaxDetailed(targetPath, text, signal, opts)).diagnostic ?? null;
+}
+
+async function cleanupEmptyDirs(dir, stopAt) {
+  if (!stopAt) return;
+  let cur = dir;
+  while (cur) {
+    try { await rmdir(cur); } catch { break; }
+    if (cur === stopAt) break;
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+}
+
+/** Check candidate text in a same-directory temp file before replacement. */
+export async function precheckSyntaxDetailed(targetPath, text, signal, opts) {
+  if (typeof targetPath !== 'string' || !targetPath) return skipped(null, 'invalid-path');
+  const ext = extname(targetPath).toLowerCase();
+  const checker = CHECKERS[ext];
+  if (!checker) return skipped(null, 'unsupported-extension');
+  if (typeof text !== 'string') return skipped(checker, 'invalid-text');
+  if (signal?.aborted) return skipped(checker, 'aborted');
+  if (Buffer.byteLength(text, 'utf8') > MAX_BYTES) return skipped(checker, 'too-large');
+  const dir = dirname(targetPath);
+  const firstCreated = await mkdir(dir, { recursive: true });
+  const tempPath = join(dir, `.wse-check-${randomUUID().slice(0, 8)}${ext}`);
+  let cleanDirs = true;
+  try {
+    const h = await open(tempPath, 'wx', 0o600);
+    try { await h.writeFile(text, 'utf8'); } finally { await h.close(); }
+    const result = await checkSyntaxDetailed(tempPath, text, signal, opts);
+    if (result.status === 'error') {
+      const diagnostic = result.diagnostic.replaceAll(tempPath, targetPath).replaceAll(basename(tempPath), basename(targetPath));
+      return { ...result, diagnostic };
+    }
+    cleanDirs = false;
+    return result;
+  } finally {
+    await unlink(tempPath).catch(() => {});
+    if (cleanDirs && firstCreated) await cleanupEmptyDirs(dir, firstCreated);
+  }
+}
+
+export async function precheckSyntax(targetPath, text, signal, opts = {}) {
+  return (await precheckSyntaxDetailed(targetPath, text, signal, opts)).diagnostic ?? null;
 }

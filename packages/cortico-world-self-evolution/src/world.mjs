@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { defaults, ID, parseConfig } from './config.mjs';
+import { defaults, ID, legacyConfigKeys, parseConfig } from './config.mjs';
 import { JobManager } from './io/jobs.mjs';
 import { readLogView } from './io/proc.mjs';
 import { collectEnvSecretValues, redactSecrets } from './io/redact.mjs';
@@ -75,9 +77,26 @@ async function deliverCompletion(host, rec, secretValues) {
     meta: { jobId: rec.id, state: rec.status, ...(Number.isInteger(rec.code) && { code: rec.code }), ...(rec.session && { session: rec.session }) },
   }, { trigger: 'flush' })).catch(() => {});
 }
+
+const warnedWithoutFlag = new Set();
+
+async function warnMigration(stateDir, keys) {
+  await mkdir(stateDir, { recursive: true }).catch(() => {});
+  try {
+    await writeFile(join(stateDir, 'v3-migration-warned.flag'), '', { flag: 'wx', mode: 0o600 });
+    if (warnedWithoutFlag.delete(stateDir)) return;
+  } catch (err) {
+    if (err.code === 'EEXIST' || warnedWithoutFlag.has(stateDir)) return;
+    warnedWithoutFlag.add(stateDir);
+  }
+  const shared = keys.includes('allowWrite') ? '，allowWrite 仍有效' : '';
+  console.warn(`[workspace] 检测到 2.x 配置键 ${keys.join(', ')}。3.x 顺手优先，默认开放宿主机工作区与命令执行${shared}。2.x 默认沙箱版已迁至 cortico-world-super-agent。`);
+}
+
 /** Create a lightweight World instance: startup-only config/secrets, tool handlers, single-point redaction. */
 export function createWorld(ctx = {}, deps = {}) {
   const config = parseConfig(ctx);
+  const legacyKeys = legacyConfigKeys(ctx);
   const secretValues = collectEnvSecretValues({
     ...(config.envDir && { botDir: config.envDir }),
     ...(config.dataDir && { dataDir: config.dataDir }),
@@ -117,7 +136,7 @@ export function createWorld(ctx = {}, deps = {}) {
     signal.throwIfAborted();
     const impl = await resolveImpl(spec.name);
     const toolCtx = {
-      rootDir: config.rootDir, stateDir: config.stateDir, withHash: config.withHash,
+      rootDir: config.rootDir, stateDir: config.stateDir, withHash: config.withHash, strictCritical: config.strictCritical,
       maxLogBytes: config.maxLogBytes, defaultWaitSec: config.defaultWaitSec, defaultTimeoutSec: config.defaultTimeoutSec,
       loginShell: config.loginShell, useScope: config.useScope,
       ...(config.permissions.has('execute') && { jobManager: ensureJobs(), sessionManager: ensureSessions() }), signal,
@@ -161,11 +180,11 @@ export function createWorld(ctx = {}, deps = {}) {
     webUi(language = 'zh') {
       const zh = language === 'zh' || language === 'zh-Hant';
       return {
-        label: zh ? '自我进化' : 'Self Evolution',
+        label: zh ? '自我进化 · 工具' : 'Self Evolution · Tools',
         lamps: [{ label: zh ? '工作区' : 'Workspace', state: shutdown.signal.aborted ? 'offline' : 'online', hint: `${specs.length} tools` }],
         promptDocs: [{
           key: 'worlds.workspace.envPrompt', role: 'envPrompt', path: ENV_PROMPT_PATH,
-          title: zh ? '自我进化 · 环境提示词' : 'Self Evolution · Environment Prompt',
+          title: zh ? '自我进化 · 工具 · 环境提示词' : 'Self Evolution · Tools · Environment Prompt',
           description: zh ? '向模型说明工作区默认目录与核心操作规范。' : 'Describes default workspace root and core tool rules.',
           vars: [
             { name: 'workspace.root', description: zh ? '默认工作区根目录。' : 'Default workspace root directory.' },
@@ -178,6 +197,11 @@ export function createWorld(ctx = {}, deps = {}) {
       hostRef = host ?? null;
       if (shutdown.signal.aborted) shutdown = new AbortController();
       if (config.permissions.has('execute')) { ensureJobs(); ensureSessions(); }
+      if (legacyKeys.length) {
+        const notice = warnMigration(config.stateDir, legacyKeys).catch(() => {});
+        pending.add(notice);
+        notice.finally(() => pending.delete(notice));
+      }
     },
     async stop(opts) {
       shutdown.abort();
@@ -196,7 +220,7 @@ export function createWorld(ctx = {}, deps = {}) {
 }
 
 export default {
-  id: ID, label: '自我进化', defaults,
+  id: ID, label: '自我进化 · 工具', defaults,
   preflight(ctx) { parseConfig(ctx); },
   create: createWorld,
   describe: { tools: describeWorkspaceTools(), events: WORKSPACE_EVENTS },

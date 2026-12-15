@@ -8,8 +8,8 @@ import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import {
-  cleanupSystemdService, inspectSystemdService,
-  probeSystemdService, readLogView, runProcess,
+  buildChildEnv, cleanupSystemdService, inspectSystemdService,
+  isSensitiveEnvKey, probeSystemdService, readLogView, runProcess,
 } from '../../src/io/proc.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -256,7 +256,7 @@ test('systemd-run forwards only whitelisted base env and explicit env without le
   assert.equal((await inspectSystemdService(proc.unit))?.state, 'missing');
 });
 
-test('W6: readLogView falls back to gb18030 when UTF-8 replacement ratio >2% and keeps clean UTF-8 untouched', async t => {
+test('readLogView falls back to gb18030 when UTF-8 replacement ratio >2% and keeps clean UTF-8 untouched', async t => {
   const dir = makeTempDir(t);
   const gbkLog = join(dir, 'win-gbk.log');
   // Encode Chinese error message in GB18030 via python3
@@ -276,4 +276,100 @@ test('W6: readLogView falls back to gb18030 when UTF-8 replacement ratio >2% and
   const utf8View = await readLogView(utf8Log, 4096);
   assert.equal(utf8View.encoding, undefined);
   assert.match(utf8View.text, /正常中文 UTF-8 日志/);
+});
+
+test('buildChildEnv strips blacklisted credential keys on non-systemd path while keeping dev/Windows vars and explicit env overrides', async t => {
+  const fixtureHome = makeTempDir(t);
+  const baseEnv = {
+    PATH: '/usr/bin',
+    HOME: fixtureHome,
+    USER: 'dev',
+    LANG: 'en_US.UTF-8',
+    LC_ALL: 'C.UTF-8',
+    NODE_ENV: 'test',
+    NODE_OPTIONS: '--max-old-space-size=512',
+    HTTP_PROXY: 'http://127.0.0.1:7890',
+    HTTPS_PROXY: 'http://127.0.0.1:7890',
+    NO_PROXY: 'localhost,127.0.0.1',
+    SystemRoot: 'C:\\Windows',
+    PATHEXT: '.COM;.EXE;.BAT',
+    COMSPEC: 'C:\\Windows\\System32\\cmd.exe',
+    TOKENIZERS_PARALLELISM: 'false',
+    PUBLIC_KEY: 'ssh-ed25519-pub',
+    // Sensitive keys across cases and patterns
+    ANTHROPIC_API_KEY: 'sk-ant-secret',
+    ANTHROPIC_BASE_URL: 'https://proxy.example.invalid',
+    OPENAI_API_KEY: 'sk-openai-secret',
+    OPENAI_ORG_ID: 'org-secret',
+    GEMINI_API_KEY: 'gem-secret',
+    NPM_TOKEN: 'npm-secret',
+    GH_TOKEN: 'gh-secret',
+    GITHUB_TOKEN: 'github-secret',
+    github_token: 'lowercase-secret',
+    DB_PASSWORD: 'pw-secret',
+    PgPassword: 'pg-secret',
+    SSH_PRIVATE_KEY: 'priv-key-secret',
+    APP_SECRET: 'app-secret',
+    WSE_TEST_SECRET_KEY: 'wse-secret',
+    MY_CUSTOM_API_KEY: 'custom-api-secret',
+  };
+
+  const childEnv = buildChildEnv(baseEnv, {
+    GITHUB_TOKEN: 'explicit-gh-override',
+    CUSTOM_PASS_THROUGH: 'hello',
+    NODE_ENV: undefined,
+  }, '/tmp/state-test');
+
+  // Sensitive inherited keys are stripped
+  for (const stripped of [
+    'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_ORG_ID',
+    'GEMINI_API_KEY', 'NPM_TOKEN', 'GH_TOKEN', 'github_token',
+    'DB_PASSWORD', 'PgPassword', 'SSH_PRIVATE_KEY', 'APP_SECRET',
+    'WSE_TEST_SECRET_KEY', 'MY_CUSTOM_API_KEY',
+  ]) {
+    assert.equal(Object.hasOwn(childEnv, stripped), false, `expected ${stripped} to be stripped`);
+  }
+
+  // Regular dev, proxy, Node, and Windows variables are preserved
+  for (const [k, v] of [
+    ['HOME', fixtureHome], ['USER', 'dev'], ['LANG', 'en_US.UTF-8'], ['LC_ALL', 'C.UTF-8'],
+    ['NODE_OPTIONS', '--max-old-space-size=512'], ['HTTP_PROXY', 'http://127.0.0.1:7890'],
+    ['HTTPS_PROXY', 'http://127.0.0.1:7890'], ['NO_PROXY', 'localhost,127.0.0.1'],
+    ['SystemRoot', 'C:\\Windows'], ['PATHEXT', '.COM;.EXE;.BAT'],
+    ['COMSPEC', 'C:\\Windows\\System32\\cmd.exe'], ['TOKENIZERS_PARALLELISM', 'false'],
+    ['PUBLIC_KEY', 'ssh-ed25519-pub'], ['WSE_STATE_DIR', '/tmp/state-test'],
+    ['GITHUB_TOKEN', 'explicit-gh-override'], ['CUSTOM_PASS_THROUGH', 'hello'],
+  ]) {
+    assert.equal(childEnv[k], v, `expected ${k} to be preserved`);
+  }
+  assert.equal(Object.hasOwn(childEnv, 'NODE_ENV'), false);
+  assert.equal(isSensitiveEnvKey('GITHUB_TOKEN'), true);
+  assert.equal(isSensitiveEnvKey('SystemRoot'), false);
+
+  // End-to-end non-systemd spawn inherits filtered process.env and preserves explicit env
+  const dir = makeTempDir(t);
+  const origGh = process.env.GH_TOKEN;
+  const origOpenAi = process.env.OPENAI_API_KEY;
+  const origKeep = process.env.WSE_TEST_DEV_FLAG;
+  process.env.GH_TOKEN = 'host-gh-leak-test';
+  process.env.OPENAI_API_KEY = 'host-openai-leak-test';
+  process.env.WSE_TEST_DEV_FLAG = 'dev-ok';
+  t.after(() => {
+    if (origGh === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = origGh;
+    if (origOpenAi === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = origOpenAi;
+    if (origKeep === undefined) delete process.env.WSE_TEST_DEV_FLAG; else process.env.WSE_TEST_DEV_FLAG = origKeep;
+  });
+
+  const proc = await runProcess({
+    script: 'python3 -c "import os; print(\'GH=\' + os.environ.get(\'GH_TOKEN\', \'STRIPPED\')); print(\'OAI=\' + os.environ.get(\'OPENAI_API_KEY\', \'STRIPPED\')); print(\'DEV=\' + os.environ.get(\'WSE_TEST_DEV_FLAG\', \'\'))"',
+    env: { OPENAI_API_KEY: 'explicit-openai-ok' },
+    logPath: join(dir, 'non-systemd-env.log'),
+    useScope: false,
+  });
+  const res = await proc.done;
+  assert.equal(res.code, 0);
+  const out = await readFile(res.logPath, 'utf8');
+  assert.match(out, /GH=STRIPPED/);
+  assert.match(out, /OAI=explicit-openai-ok/);
+  assert.match(out, /DEV=dev-ok/);
 });

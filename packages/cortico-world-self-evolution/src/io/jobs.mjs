@@ -402,13 +402,37 @@ export class JobManager {
   scanStates = new Map();
   seq = 0;
   closed = false;
+  #inspectService;
+  #inspectServiceSync;
+  #cleanupService;
+  #cleanupServiceSync;
+  #killTree;
+  #killTreeSync;
+  #pollMs;
 
-  constructor({ stateDir, onEvent } = {}) {
+  constructor({
+    stateDir,
+    onEvent,
+    inspectService = inspectSystemdService,
+    inspectServiceSync = inspectSystemdServiceSync,
+    cleanupService = cleanupSystemdService,
+    cleanupServiceSync = cleanupSystemdServiceSync,
+    killTree = killProcessTree,
+    killTreeSync = killProcessTreeSync,
+    pollMs = EXT_POLL_MS,
+  } = {}) {
     if (typeof stateDir !== 'string' || !stateDir.trim()) throw new TypeError('stateDir is required');
     this.stateDir = stateDir;
     this.jobsDir = join(stateDir, 'jobs');
     this.logsDir = join(stateDir, 'logs');
     this.onEvent = onEvent;
+    this.#inspectService = inspectService;
+    this.#inspectServiceSync = inspectServiceSync;
+    this.#cleanupService = cleanupService;
+    this.#cleanupServiceSync = cleanupServiceSync;
+    this.#killTree = killTree;
+    this.#killTreeSync = killTreeSync;
+    this.#pollMs = pollMs;
     if (!existsSync(this.jobsDir)) return;
     for (const d of readdirSync(this.jobsDir, { withFileTypes: true })) {
       if (!d.isFile() || !d.name.endsWith('.json')) continue;
@@ -420,18 +444,175 @@ export class JobManager {
         if (m) this.seq = Math.max(this.seq, Number(m[1]));
         const converged = this.#reconcileSync(rec, filePath);
         this.records.set(rec.id, converged);
+        if (converged.status === 'running' && converged.backend === 'systemd-service' && converged.unit) {
+          this.#attachServiceWatcher(converged);
+        }
       } catch { /* ignore corrupt record */ }
     }
+  }
+
+  #attachServiceWatcher(rec) {
+    let pollTimer = null;
+    let timeoutTimer = null;
+    let logWatcher = null;
+    let polling = false;
+    let pollTick = 0;
+    let resolved = false;
+    let stopReason = null;
+    let stopPromise = null;
+    let resolveDone;
+    const done = new Promise(resolve => { resolveDone = resolve; });
+
+    const active = {
+      proc: null,
+      backend: 'systemd-service',
+      waiters: new Set(),
+      notify: this.onEvent,
+      finalizing: null,
+      detached: false,
+      recovered: true,
+    };
+
+    const clearWatchers = () => {
+      clearInterval(pollTimer);
+      clearTimeout(timeoutTimer);
+      logWatcher?.close();
+      pollTimer = null;
+      timeoutTimer = null;
+      logWatcher = null;
+    };
+
+    const settle = payload => {
+      if (resolved) return;
+      resolved = true;
+      clearWatchers();
+      resolveDone(payload);
+    };
+
+    const cancel = (why = 'aborted') => {
+      if (resolved || active.detached) return Promise.resolve(true);
+      if (!stopReason) {
+        stopReason = why;
+        const cur = this.records.get(rec.id) ?? rec;
+        stopPromise = Promise.resolve(this.#killTree(cur.pid, { unit: rec.unit })).catch(() => {}).finally(() => {
+          const latest = this.records.get(rec.id) ?? cur;
+          const logBytes = statLogBytesSync(latest.logPath, latest.logBytes ?? 0);
+          settle({
+            reason: stopReason,
+            code: null,
+            signal: 'SIGKILL',
+            logBytes,
+            logLimitExceeded: stopReason === 'log_limit_exceeded' || (latest.maxLogBytes !== undefined && logBytes > latest.maxLogBytes),
+          });
+        });
+      }
+      return stopPromise;
+    };
+
+    const detach = () => {
+      settle({ detached: true });
+    };
+
+    const checkLogLimit = () => {
+      if (resolved || active.detached || this.closed || stopReason) return;
+      const cur = this.records.get(rec.id) ?? rec;
+      if (cur.maxLogBytes !== undefined && statLogBytesSync(cur.logPath, 0) > cur.maxLogBytes) {
+        cancel('log_limit_exceeded');
+      }
+    };
+
+    const pollCheck = (forceInspect = false) => {
+      checkLogLimit();
+      if (resolved || active.detached || this.closed || stopReason || polling) return null;
+      const cur = this.records.get(rec.id) ?? rec;
+      if (cur.status !== 'running') {
+        clearWatchers();
+        return null;
+      }
+      if (isTimedOut(cur)) return cancel('timeout');
+      pollTick++;
+      if (!forceInspect && cur.pid > 0 && probePid(cur.pid) !== 'dead' && pollTick % 10 !== 0) return null;
+      polling = true;
+      return Promise.resolve(this.#inspectService(rec.unit))
+        .then(async info => {
+          if (resolved || active.detached || this.closed || stopReason) return;
+          const latest = this.records.get(rec.id) ?? cur;
+          if (latest.status !== 'running') return;
+          if (info?.state === 'running') {
+            if (info.pid > 0 && info.pid !== latest.pid) {
+              this.records.set(rec.id, { ...latest, pid: info.pid });
+            }
+            return;
+          }
+          if (info?.state === 'exited') {
+            await Promise.resolve(this.#cleanupService(rec.unit)).catch(() => {});
+            const finalRec = buildSystemdFinalRecord(latest, info, statLogBytesSync(latest.logPath, latest.logBytes ?? 0));
+            settle({
+              code: finalRec.code,
+              signal: finalRec.signal,
+              reason: finalRec.reason,
+              durationMs: finalRec.durationMs,
+              logBytes: finalRec.logBytes,
+              logLimitExceeded: finalRec.logLimitExceeded,
+              endedAt: finalRec.endedAt,
+            });
+            return;
+          }
+          if ((!info || info.state === 'missing') && probePid(latest.pid) === 'dead') {
+            settle({
+              reason: 'lost_after_restart',
+              code: null,
+              signal: null,
+              logBytes: statLogBytesSync(latest.logPath, latest.logBytes ?? 0),
+            });
+          }
+        })
+        .catch(() => {})
+        .finally(() => { polling = false; });
+    };
+
+    const proc = {
+      pid: rec.pid,
+      unit: rec.unit,
+      backend: 'systemd-service',
+      logPath: rec.logPath,
+      done,
+      cancel,
+      detach,
+      pollNow: () => pollCheck(true),
+    };
+    active.proc = proc;
+
+    if (Number.isFinite(rec.timeoutMs) && rec.timeoutMs > 0 && Number.isFinite(rec.startedAt)) {
+      const remMs = Math.max(1, rec.startedAt + rec.timeoutMs - Date.now());
+      (timeoutTimer = setTimeout(() => {
+        if (!this.closed && !active.detached) cancel('timeout');
+      }, remMs)).unref();
+    }
+    if (rec.maxLogBytes !== undefined && rec.logPath) {
+      try { (logWatcher = watch(rec.logPath, { persistent: false }, checkLogLimit)).on('error', () => {}); } catch { /* poll handles it */ }
+    }
+    (pollTimer = setInterval(() => { pollCheck(false); }, this.#pollMs)).unref();
+
+    this.running.set(rec.id, active);
+    if (!this.scanStates.has(rec.id)) this.scanStates.set(rec.id, {});
+    done
+      .then(outcome => {
+        if (!active.detached && !this.closed && !outcome?.detached) {
+          return this.#finalize(rec.id, outcome ?? { reason: 'error' });
+        }
+      })
+      .catch(() => { this.running.delete(rec.id); });
   }
 
   #reconcileSync(rec, filePath = join(this.jobsDir, `${rec.id}.json`)) {
     if (!rec || rec.status !== 'running' || this.running.has(rec.id)) return rec;
     const isService = rec.backend === 'systemd-service' && Boolean(rec.unit);
-    const info = isService ? inspectSystemdServiceSync(rec.unit) : null;
+    const info = isService ? this.#inspectServiceSync(rec.unit) : null;
     const plan = planReconcile(rec, info, statLogBytesSync(rec.logPath, rec.logBytes ?? 0));
     if (plan.action === 'keep') return rec;
-    if (plan.killTree) killProcessTreeSync(plan.killPid ?? rec.pid, { unit: plan.cleanupUnit ? rec.unit : undefined });
-    else if (plan.cleanupUnit && rec.unit) cleanupSystemdServiceSync(rec.unit);
+    if (plan.killTree) this.#killTreeSync(plan.killPid ?? rec.pid, { unit: plan.cleanupUnit ? rec.unit : undefined });
+    else if (plan.cleanupUnit && rec.unit) this.#cleanupServiceSync(rec.unit);
     if (plan.unlinkStdin) unlinkQuietSync(rec.stdinPath);
     this.records.set(rec.id, plan.nextRec);
     try { persistRecordSync(filePath, plan.nextRec); } catch { /* ignore */ }
@@ -441,11 +622,11 @@ export class JobManager {
   async #reconcileAsync(rec) {
     if (!rec || rec.status !== 'running' || this.running.has(rec.id)) return rec;
     const isService = rec.backend === 'systemd-service' && Boolean(rec.unit);
-    const info = isService ? await inspectSystemdService(rec.unit) : null;
+    const info = isService ? await this.#inspectService(rec.unit) : null;
     const plan = planReconcile(rec, info, statLogBytesSync(rec.logPath, rec.logBytes ?? 0));
     if (plan.action === 'keep') return rec;
-    if (plan.killTree) await killProcessTree(plan.killPid ?? rec.pid, { unit: plan.cleanupUnit ? rec.unit : undefined });
-    else if (plan.cleanupUnit && rec.unit) await cleanupSystemdService(rec.unit);
+    if (plan.killTree) await this.#killTree(plan.killPid ?? rec.pid, { unit: plan.cleanupUnit ? rec.unit : undefined });
+    else if (plan.cleanupUnit && rec.unit) await this.#cleanupService(rec.unit);
     if (plan.unlinkStdin && rec.stdinPath) await unlink(rec.stdinPath).catch(() => {});
     await this.#persist(plan.nextRec).catch(() => {});
     return plan.nextRec;
@@ -483,6 +664,7 @@ export class JobManager {
         reason: res.reason,
         code: res.code ?? null,
         signal: res.signal ?? null,
+        endedAt: res.endedAt,
         durationMs: res.durationMs,
         logBytes: res.logBytes ?? 0,
         logLimitExceeded: Boolean(res.logLimitExceeded),
@@ -678,13 +860,17 @@ export class JobManager {
     if (untilRe) {
       const hit = await scanLogForRegex(rec.logPath, scanState, untilRe);
       if (hit !== null) {
+        const active = this.running.get(id);
+        if (active?.recovered) await active.proc.pollNow?.();
         const cur = this.records.get(id) ?? rec;
         const latest = this.running.has(id) ? cur : await this.#reconcileAsync(cur);
         return { ...this.#view(latest), matched: true, matchedLine: hit };
       }
     }
 
-    const active = this.running.get(id);
+    let active = this.running.get(id);
+    if (active?.recovered && waitSec === 0) await active.proc.pollNow?.();
+    active = this.running.get(id);
     const initialLatest = active ? (this.records.get(id) ?? rec) : await this.#reconcileAsync(this.records.get(id) ?? rec);
     if (initialLatest.status !== 'running' || waitSec === 0) {
       return { ...this.#view(initialLatest), ...(untilRe ? { matched: false } : {}) };
@@ -736,7 +922,9 @@ export class JobManager {
   async tail(id, lines = 50, maxBytes = 16 * 1024) {
     let rec = this.records.get(id);
     if (!rec) throw new Error(`WORKSPACE_JOB_NOT_FOUND: ${id}`);
-    rec = await this.#reconcileAsync(rec);
+    const active = this.running.get(id);
+    if (active?.recovered) await active.proc.pollNow?.();
+    rec = await this.#reconcileAsync(this.records.get(id) ?? rec);
     const tail = await readLogTail(rec.logPath, lines, maxBytes);
     return { ...this.#view(rec), ...tail };
   }
@@ -767,14 +955,16 @@ export class JobManager {
     if (!active) {
       rec = await this.#reconcileAsync(rec);
       if (rec.status !== 'running') return this.#view(rec);
-      await killProcessTree(rec.pid, { unit: rec.unit });
+      await this.#killTree(rec.pid, { unit: rec.unit });
       for (let i = 0; i < 20 && probePid(rec.pid) === 'alive'; i++) await sleep(10);
       if (rec.stdinPath) await unlink(rec.stdinPath).catch(() => {});
       const cancelledRec = buildFinalRecord(rec, { status: 'cancelled', reason: 'aborted' });
       await this.#persist(cancelledRec);
       return this.#view(cancelledRec);
     }
-    rec.status = 'cancelled';
+    if (active.finalizing) return this.#view(await active.finalizing);
+    const latestRec = this.records.get(id) ?? rec;
+    latestRec.status = 'cancelled';
     await active.proc.cancel('aborted');
     const res = await active.proc.done.catch(() => ({ reason: 'aborted' }));
     return this.#view(await this.#finalize(id, { ...res, reason: 'aborted' }, 'cancelled'));

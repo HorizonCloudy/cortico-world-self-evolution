@@ -229,10 +229,10 @@ class EvoCliTest(unittest.TestCase):
 
             ep_file = tmp_dir / "episodes.jsonl"
             ep_records = [
-                {"event": "dispatch", "ts": (now - dt.timedelta(hours=2)).isoformat(), "taskId": "w900-a", "target": "worker-a"},
-                {"event": "steer", "ts": (now - dt.timedelta(hours=1, minutes=30)).isoformat(), "taskId": "w900-a", "target": "worker-a"},
-                {"event": "finish", "ts": (now - dt.timedelta(hours=1)).isoformat(), "taskId": "w900-a", "target": "worker-a", "outcome": "done", "wallSec": 120.0, "kitUsed": ["dispatch"]},
-                {"event": "finish", "ts": (now - dt.timedelta(minutes=30)).isoformat(), "taskId": "w901-b", "target": "worker-b", "outcome": "failed", "wallSec": 240.0, "kitUsed": []},
+                {"event": "dispatch", "ts": (now - dt.timedelta(hours=2)).isoformat(), "taskId": "episode-a", "target": "worker-a"},
+                {"event": "steer", "ts": (now - dt.timedelta(hours=1, minutes=30)).isoformat(), "taskId": "episode-a", "target": "worker-a"},
+                {"event": "finish", "ts": (now - dt.timedelta(hours=1)).isoformat(), "taskId": "episode-a", "target": "worker-a", "outcome": "done", "wallSec": 120.0, "kitUsed": ["dispatch"]},
+                {"event": "finish", "ts": (now - dt.timedelta(minutes=30)).isoformat(), "taskId": "episode-b", "target": "worker-b", "outcome": "failed", "wallSec": 240.0, "kitUsed": []},
             ]
             ep_file.write_text("\n".join(json.dumps(r) for r in ep_records) + "\n", encoding="utf-8")
 

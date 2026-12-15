@@ -270,7 +270,7 @@ class KitAndDispatchTest(unittest.TestCase):
                         DISPATCH_BIN,
                         "send",
                         "--to", target,
-                        "--task", f"w999-test-{target}",
+                        "--task", f"fixture-test-{target}",
                         "--goal", "synthetic dry run",
                         "--brief", str(brief_file),
                         "--workdir", str(tmp / f"work-{target}"),
@@ -314,7 +314,7 @@ class KitAndDispatchTest(unittest.TestCase):
                     DISPATCH_BIN,
                     "send",
                     "--to", "codex",
-                    "--task", "w999-mock-codex",
+                    "--task", "fixture-mock-codex",
                     "--workdir", str(codex_work),
                     "--goal", "mock codex end-to-end",
                     "--brief", str(brief_file),
@@ -340,7 +340,7 @@ class KitAndDispatchTest(unittest.TestCase):
                     DISPATCH_BIN,
                     "send",
                     "--to", "subagent",
-                    "--task", "w999-sub",
+                    "--task", "fixture-sub",
                     "--goal", "subagent run",
                     "--brief", str(brief_file),
                     "--targets-file", str(targets_file),
@@ -354,7 +354,7 @@ class KitAndDispatchTest(unittest.TestCase):
                 pf_ep = tmp / "pf_episodes.jsonl"
                 r_ok = run_cli(
                     DISPATCH_BIN,
-                    "send", "--to", "worker-a", "--task", "w999-pf-ok", "--goal", "pf ok",
+                    "send", "--to", "worker-a", "--task", "fixture-pf-ok", "--goal", "pf ok",
                     "--text", "hello", "--targets-file", str(targets_file), "--episodes-file", str(pf_ep), "--json",
                 )
                 self.assertEqual(r_ok.returncode, 0, r_ok.stderr or r_ok.stdout)
@@ -363,13 +363,13 @@ class KitAndDispatchTest(unittest.TestCase):
                 self.assertEqual(d_ok["preflight"]["controlStatus"]["model"], "model-alpha-mock")
 
                 peer_state_file.write_text(
-                    "status=running task=w999-other epoch=11 hop=1/10 round=2 phase=tools phaseAge=3s unreadSteers=0",
+                    "status=running task=fixture-other epoch=11 hop=1/10 round=2 phase=tools phaseAge=3s unreadSteers=0",
                     encoding="utf-8",
                 )
                 ep_before = pf_ep.read_text(encoding="utf-8")
                 r_busy = run_cli(
                     DISPATCH_BIN,
-                    "send", "--to", "worker-a", "--task", "w999-pf-busy", "--goal", "pf busy",
+                    "send", "--to", "worker-a", "--task", "fixture-pf-busy", "--goal", "pf busy",
                     "--text", "hello", "--targets-file", str(targets_file), "--episodes-file", str(pf_ep), "--json",
                 )
                 self.assertEqual(r_busy.returncode, 3)
@@ -381,7 +381,7 @@ class KitAndDispatchTest(unittest.TestCase):
                 peer_state_file.write_text(str(mock_state["peer_line"]), encoding="utf-8")
                 r_dead = run_cli(
                     DISPATCH_BIN,
-                    "send", "--to", "worker-b", "--task", "w999-pf-dead", "--goal", "pf dead",
+                    "send", "--to", "worker-b", "--task", "fixture-pf-dead", "--goal", "pf dead",
                     "--text", "hello", "--targets-file", str(targets_file), "--episodes-file", str(pf_ep), "--json",
                 )
                 self.assertEqual(r_dead.returncode, 3)
@@ -393,7 +393,7 @@ class KitAndDispatchTest(unittest.TestCase):
                 }
                 r_nr = run_cli(
                     DISPATCH_BIN,
-                    "send", "--to", "worker-a", "--task", "w999-pf-notready", "--goal", "pf nr",
+                    "send", "--to", "worker-a", "--task", "fixture-pf-notready", "--goal", "pf nr",
                     "--text", "hello", "--targets-file", str(targets_file), "--episodes-file", str(pf_ep), "--json",
                 )
                 self.assertEqual(r_nr.returncode, 3)
@@ -405,7 +405,7 @@ class KitAndDispatchTest(unittest.TestCase):
                 }
                 r_pl_ok = run_cli(
                     DISPATCH_BIN,
-                    "send", "--to", "worker-a", "--task", "w999-pf-probe-ok", "--goal", "probe ok",
+                    "send", "--to", "worker-a", "--task", "fixture-pf-probe-ok", "--goal", "probe ok",
                     "--text", "hello", "--probe-llm", "--probe-timeout", "5",
                     "--targets-file", str(targets_file), "--episodes-file", str(pf_ep), "--json",
                 )
@@ -415,7 +415,7 @@ class KitAndDispatchTest(unittest.TestCase):
                 mock_state["test_body"] = {"ok": False, "status": 504, "error": "Gateway 504 timeout"}
                 r_pl_fail = run_cli(
                     DISPATCH_BIN,
-                    "send", "--to", "worker-a", "--task", "w999-pf-probe-fail", "--goal", "probe fail",
+                    "send", "--to", "worker-a", "--task", "fixture-pf-probe-fail", "--goal", "probe fail",
                     "--text", "hello", "--probe-llm", "--probe-timeout", "5",
                     "--targets-file", str(targets_file), "--episodes-file", str(pf_ep), "--json",
                 )
@@ -423,12 +423,12 @@ class KitAndDispatchTest(unittest.TestCase):
                 self.assertEqual(json.loads(r_pl_fail.stdout)["preflight"]["reason"], "llm_probe_failed")
 
                 peer_state_file.write_text(
-                    "status=running task=w999-other epoch=11 hop=1/10 round=2 phase=tools phaseAge=3s unreadSteers=0",
+                    "status=running task=fixture-other epoch=11 hop=1/10 round=2 phase=tools phaseAge=3s unreadSteers=0",
                     encoding="utf-8",
                 )
                 r_bypass = run_cli(
                     DISPATCH_BIN,
-                    "send", "--to", "worker-b", "--task", "w999-pf-bypass", "--goal", "bypass",
+                    "send", "--to", "worker-b", "--task", "fixture-pf-bypass", "--goal", "bypass",
                     "--text", "hello", "--no-preflight",
                     "--targets-file", str(targets_file), "--episodes-file", str(pf_ep), "--json",
                 )
@@ -436,12 +436,12 @@ class KitAndDispatchTest(unittest.TestCase):
 
                 # 6. steer & cancel (dry-run and mock live)
                 r_steer = run_cli(
-                    DISPATCH_BIN, "steer", "--to", "worker-a", "--task", "w999-pf-ok",
+                    DISPATCH_BIN, "steer", "--to", "worker-a", "--task", "fixture-pf-ok",
                     "--text", "check edge case", "--targets-file", str(targets_file), "--episodes-file", str(pf_ep), "--json",
                 )
                 self.assertEqual(r_steer.returncode, 0, r_steer.stderr)
                 r_can = run_cli(
-                    DISPATCH_BIN, "cancel", "--to", "worker-b", "--task", "w999-pf-bypass",
+                    DISPATCH_BIN, "cancel", "--to", "worker-b", "--task", "fixture-pf-bypass",
                     "--reason", "upstream 502", "--targets-file", str(targets_file), "--episodes-file", str(pf_ep), "--json",
                 )
                 self.assertEqual(r_can.returncode, 0, r_can.stderr)
@@ -451,7 +451,7 @@ class KitAndDispatchTest(unittest.TestCase):
                 rep_file.write_text("# Report\n", encoding="utf-8")
                 fin_ep = tmp / "fin_episodes.jsonl"
                 r_fin = run_cli(
-                    DISPATCH_BIN, "finish", "--task", "w999-fin-1", "--outcome", "done",
+                    DISPATCH_BIN, "finish", "--task", "fixture-fin-1", "--outcome", "done",
                     "--target", "worker-a", "--report", str(rep_file), "--wall-sec", "123.4",
                     "--kit-used", "dispatch", "--episodes-file", str(fin_ep), "--json",
                 )

@@ -233,7 +233,7 @@ test('WSE-P2-04: workspaceRead supports #symbol across md/py/sh/js, literal # fi
   );
 });
 
-test('W2 & W3: workspaceRead clips >400B lines in wide reads, preserves full lines in <=3-line ranges, and applies 15% explicit-range slack', async t => {
+test('workspaceRead clips >400B lines in wide reads, preserves full lines in <=3-line ranges, and applies 15% explicit-range slack', async t => {
   const root = await makeTempDir(t);
   const hugeMeta = '@Metadata(d2={"' + 'K'.repeat(520) + '"})';
   const metaHash = lineHash(hugeMeta);
@@ -247,7 +247,7 @@ test('W2 & W3: workspaceRead clips >400B lines in wide reads, preserves full lin
   const narrowRead = await workspaceRead({ paths: ['Meta.kt:2-2'] }, { rootDir: root });
   assert.ok(narrowRead.includes(`2:${metaHash}|${hugeMeta}`), 'explicit <=3-line read must not clip long line');
 
-  // W3: explicit range slightly above budget (<=15% slack) returns untruncated; >15% still truncates
+  // explicit range slightly above budget (<=15% slack) returns untruncated; >15% still truncates
   const rows = Array.from({ length: 20 }, (_, i) => `const r_${String(i + 1).padStart(2, '0')} = "${'x'.repeat(30)}";`);
   await writeFile(join(root, 'slack.mjs'), rows.join('\n') + '\n', 'utf8');
   const exact = await workspaceRead({ paths: ['slack.mjs:1-20'] }, { rootDir: root });

@@ -127,7 +127,7 @@ test('workspaceRun steps always continue on failure, ignore ignoreError:false, s
   assert.match(asym.split('\n')[0], /^RUN steps 1\/2 ok, 1 failed \(/);
   assert.match(asym, /FATAL_ROOT_CAUSE/);
 
-  // Steps backgrounding if a step exceeds wait
+  // Steps backgrounding if a step exceeds wait (last step -> no remaining steps line; middle step -> lists unstarted remaining steps)
   const bgStep = await workspaceRun({
     wait: 0.04,
     steps: [
@@ -138,9 +138,29 @@ test('workspaceRun steps always continue on failure, ignore ignoreError:false, s
   const bgStepHead = bgStep.split('\n')[0];
   assert.ok(bgStepHead.length <= 160);
   const bgStepId = bgStepHead.match(/^RUN bg id=(\S+) pid=\d+ \(step 2\/2 slow, running >/)[1];
+  assert.doesNotMatch(bgStep, /remaining steps not started/);
   assert.match(bgStep, /FAST_DONE/);
   const slowDone = await workspaceJob({ action: 'wait', id: bgStepId, wait: 5 }, ctx);
   assert.match(slowDone, /SLOW_DONE/);
+
+  const markerFile = join(ctx.rootDir, 'should-not-run.txt');
+  const bgMidStep = await workspaceRun({
+    wait: 0.04,
+    steps: [
+      { label: 'prep', script: 'echo PREP_OK' },
+      { label: 'daemon', script: 'sleep 0.25; echo DAEMON_DONE' },
+      { label: 'verify', script: `echo VERIFY > "${markerFile}"` },
+      { script: 'echo UNLABELED_FOURTH' },
+    ],
+  }, ctx);
+  const bgMidHead = bgMidStep.split('\n')[0];
+  assert.ok(bgMidHead.length <= 160);
+  const bgMidId = bgMidHead.match(/^RUN bg id=(\S+) pid=\d+ \(step 2\/4 daemon, running >/)[1];
+  assert.match(bgMidStep, /^remaining steps not started \(2\): 3:verify, 4:step-4$/m);
+  assert.match(bgMidStep, /PREP_OK/);
+  const midDone = await workspaceJob({ action: 'wait', id: bgMidId, wait: 5 }, ctx);
+  assert.match(midDone, /DAEMON_DONE/);
+  await assert.rejects(readFile(markerFile, 'utf8'), /ENOENT/);
 
   // Single-item steps still works cleanly (formatSectionedOutput returns null for <2 sections)
   const singleStep = await workspaceRun({ steps: [{ label: 'solo', script: 'echo SOLO_OK' }] }, ctx);
@@ -267,7 +287,7 @@ test('WSE-P2-02: workspaceRun supports persistent bash/python/node sessions with
   assert.match(n2.split('\n')[0], /^RUN session=node:calc exit=0 \(/);
   assert.match(n2, /123/);
 
-  // 4) Validation guards (including W5 session+stdin rejection and W8 MAX_STEPS=12)
+  // 4) Validation guards (including session+stdin rejection and MAX_STEPS=12)
   await assert.rejects(workspaceRun({ session: 'bash', steps: [{ script: 'echo 1' }] }, ctx), TypeError);
   await assert.rejects(workspaceRun({ session: 'python', command: 'echo', args: ['x'] }, ctx), TypeError);
   await assert.rejects(workspaceRun({ session: 'ruby:bad', script: 'puts 1' }, ctx), TypeError);
@@ -275,17 +295,17 @@ test('WSE-P2-02: workspaceRun supports persistent bash/python/node sessions with
   await assert.rejects(workspaceRun({ steps: Array.from({ length: 13 }, (_, i) => ({ script: `echo ${i}` })) }, ctx), /1\.\.12/);
 });
 
-test('W1/W3/W5/W6: wse CLI reachable in workspaceRun, 15% ok slack, session rebuild (new), and [gb18030] tag', async t => {
+test('wse CLI reachable in workspaceRun, 15% ok slack, session rebuild (new), and [gb18030] tag', async t => {
   const ctx = makeCtx(t);
   await mkdir(ctx.rootDir, { recursive: true });
 
-  // W1: wse CLI is on PATH and WSE_STATE_DIR points to ctx.stateDir
+  // wse CLI is on PATH and WSE_STATE_DIR points to ctx.stateDir
   const cliRes = await workspaceRun({ script: 'which wse && wse changed' }, ctx);
   assert.match(cliRes.split('\n')[0], /^RUN exit=0 \(/);
   assert.match(cliRes, /No preimage changes recorded/);
   assert.ok(cliRes.includes(ctx.stateDir), `expected stateDir ${ctx.stateDir} in wse changed output`);
 
-  // W3: ok output within 15% of 2560B default budget (~2800B) is returned untruncated
+  // ok output within 15% of 2560B default budget (~2800B) is returned untruncated
   const slackRes = await workspaceRun({
     script: 'python3 -c "print(\'S_START\'); [print(f\'row-{i:02d}-{\'A\'*45}\') for i in range(50)]; print(\'S_END\')"',
   }, ctx);
@@ -294,7 +314,7 @@ test('W1/W3/W5/W6: wse CLI reachable in workspaceRun, 15% ok slack, session rebu
   assert.match(slackRes, /S_START/);
   assert.match(slackRes, /S_END/);
 
-  // W5: crashed/exited session marks next call (new) again
+  // crashed/exited session marks next call (new) again
   const s1 = await workspaceRun({ session: 'bash:reborn', script: 'echo FIRST; exit 4' }, ctx);
   assert.match(s1.split('\n')[0], /^RUN session=bash:reborn\(new\) exit=4 \(/);
   const s2 = await workspaceRun({ session: 'bash:reborn', script: 'echo SECOND' }, ctx);
@@ -302,7 +322,7 @@ test('W1/W3/W5/W6: wse CLI reachable in workspaceRun, 15% ok slack, session rebu
   const s3 = await workspaceRun({ session: 'bash:reborn', script: 'echo THIRD' }, ctx);
   assert.match(s3.split('\n')[0], /^RUN session=bash:reborn exit=0 \(/);
 
-  // W6: GBK output is decoded cleanly and tagged [gb18030] in status line
+  // GBK output is decoded cleanly and tagged [gb18030] in status line
   const gbkRes = await workspaceRun({
     script: 'python3 -c "import sys; sys.stdout.buffer.write(\'错误：系统找不到指定的文件。\\n\'.encode(\'gb18030\'))"',
   }, ctx);

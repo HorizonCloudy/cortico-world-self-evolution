@@ -126,7 +126,7 @@ describe('dual-stream closed loop E2E', () => {
     world.onRunPhase({ state: 'idle', running: [], enteredAt: new Date().toISOString() });
 
     const baseUrl = `http://127.0.0.1:${world.address().port}`;
-    const taskId = 'w228-e2e-task';
+    const taskId = 'loopback-e2e-task';
 
     // 1. dispatch via peer-cli.mjs using 0600 token file -> trigger: 'flush'
     const dispatchRes = await runCliSubprocess([
@@ -149,7 +149,7 @@ describe('dual-stream closed loop E2E', () => {
     assert.equal(pushedEvents.length, 1);
     assert.equal(pushedEvents[0].opts.trigger, 'flush');
     assert.equal(pushedEvents[0].event.type, 'peer.dispatch');
-    assert.match(pushedEvents[0].event.text, /^\[主脑指令 kind=dispatch task=w228-e2e-task hop=1\/5\]/);
+    assert.match(pushedEvents[0].event.text, /^\[主脑指令 kind=dispatch task=loopback-e2e-task hop=1\/5\]/);
     assert.equal(dispatchRes.stdout.includes(inboundToken), false);
     assert.equal(dispatchRes.stderr.includes(inboundToken), false);
 
@@ -168,7 +168,7 @@ describe('dual-stream closed loop E2E', () => {
     assert.equal(pushedEvents.length, 2);
     assert.equal(pushedEvents[1].opts.trigger, 'interrupt');
     assert.equal(pushedEvents[1].event.type, 'peer.steer');
-    assert.match(pushedEvents[1].event.text, /^\[主脑指令 kind=steer task=w228-e2e-task hop=2\/5\]/);
+    assert.match(pushedEvents[1].event.text, /^\[主脑指令 kind=steer task=loopback-e2e-task hop=2\/5\]/);
 
     // 3. Call peer_report tool -> verify main brain receives device_id & structured header, zero token leak
     const [peerReportTool] = world.tools();
@@ -183,7 +183,7 @@ describe('dual-stream closed loop E2E', () => {
     assert.equal(receiptRaw.includes(callbackToken), false);
     assert.equal(receiptRaw.includes(inboundToken), false);
     const receipt = JSON.parse(receiptRaw);
-    const expectedReportId = `peer-worker-p${world.address().port}-e1-w228-e2e-task-r1`;
+    const expectedReportId = `peer-worker-p${world.address().port}-e1-loopback-e2e-task-r1`;
     assert.equal(receipt.ok, true);
     assert.equal(receipt.id, expectedReportId);
     assert.equal(receipt.device_id, 'peer-worker-stream');
@@ -196,7 +196,7 @@ describe('dual-stream closed loop E2E', () => {
     assert.ok(Number.isFinite(Date.parse(msg.created_at)));
     assert.equal(
       msg.text.split('\n')[0],
-      '[副流回报 task=w228-e2e-task status=progress hop=2/5]',
+      '[副流回报 task=loopback-e2e-task status=progress hop=2/5]',
     );
     assert.ok(msg.text.includes('Completed auth and boundary review'));
     assert.ok(msg.text.includes('artifacts: pkg/src/auth.mjs, pkg/src/protocol.mjs'));

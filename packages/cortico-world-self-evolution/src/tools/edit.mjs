@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { decodeTextSlice, indexLines } from '../algos/lines.mjs';
 import { applyEditsDetailed, editList } from '../algos/match.mjs';
 import { atomicReplace, isCriticalPath, resolvePath, statFile, statVersion, withPathLock } from '../io/fsx.mjs';
-import { checkSyntax } from '../io/verify.mjs';
+import { checkSyntax, precheckSyntax } from '../io/verify.mjs';
 
 const MAX_EDIT_BYTES = 8 * 1024 * 1024;
 
@@ -22,12 +22,19 @@ function validateVersionArg(version) {
   }
 }
 
-function criticalBackupLine(targetPath, displayPath, preimage) {
-  if (!isCriticalPath(targetPath)) return null;
-  if (preimage?.id) {
-    return `CRITICAL PATH BACKUP (${displayPath}): id=${preimage.id} — revert with \`wse undo ${preimage.id}\``;
+function shouldStrictPrecheck(targetPath, ctx) {
+  const strict = ctx?.strictCritical ?? true;
+  return Boolean(strict && isCriticalPath(targetPath));
+}
+
+function receiptBackupLine(targetPath, displayPath, preimage) {
+  if (isCriticalPath(targetPath)) {
+    if (preimage?.id) {
+      return `CRITICAL PATH BACKUP (${displayPath}): id=${preimage.id} — revert with \`wse undo ${preimage.id}\``;
+    }
+    return `CRITICAL PATH NOTICE (${displayPath}): modified without stateDir preimage backup`;
   }
-  return `CRITICAL PATH NOTICE (${displayPath}): modified without stateDir preimage backup`;
+  return preimage?.id ? `preimage: id=${preimage.id} (wse undo ${preimage.id})` : null;
 }
 
 /** Create or atomically replace/append a file, run syntax check, and flag critical paths. */
@@ -69,6 +76,14 @@ export async function workspaceWrite(args = {}, ctx = {}) {
       finalText = text;
     }
 
+    const preStrict = shouldStrictPrecheck(targetPath, ctx);
+    if (preStrict) {
+      const preErr = await precheckSyntax(targetPath, finalText, signal);
+      if (preErr) {
+        throw new Error(`WORKSPACE_SYNTAX_ERROR: ${displayPath} (${preErr}) — critical file write aborted`);
+      }
+    }
+
     const res = await atomicReplace(targetPath, finalBytes, {
       expectedStat: st,
       mode,
@@ -77,13 +92,13 @@ export async function workspaceWrite(args = {}, ctx = {}) {
       signal,
     });
 
-    const syntaxErr = await checkSyntax(targetPath, finalText, signal);
+    const syntaxErr = preStrict ? null : await checkSyntax(targetPath, finalText, signal);
     const lineCount = indexLines(finalText).length;
     const action = !st ? 'created' : (append ? 'appended' : 'replaced');
     const flags = [action, makeExec && '+x', syntaxErr && 'syntax error'].filter(Boolean).join(', ');
     const lines = [capAnchor(`WRITE ${displayPath} (${finalBytes.byteLength}B, ${lineCount} lines, ${flags})`)];
     if (syntaxErr) lines.push(`syntax: ${syntaxErr}`);
-    const backup = criticalBackupLine(targetPath, displayPath, res.preimage);
+    const backup = receiptBackupLine(targetPath, displayPath, res.preimage);
     if (backup) lines.push(backup);
     return lines.join('\n');
   });
@@ -133,6 +148,14 @@ export async function workspaceEdit(args = {}, ctx = {}) {
     }
 
     const outBytes = Buffer.from(edited.text, 'utf8');
+    const preStrict = shouldStrictPrecheck(targetPath, ctx);
+    if (preStrict) {
+      const preErr = await precheckSyntax(targetPath, edited.text, signal);
+      if (preErr) {
+        throw new Error(`WORKSPACE_SYNTAX_ERROR: ${displayPath} (${preErr}) — critical file edit aborted`);
+      }
+    }
+
     const res = await atomicReplace(targetPath, outBytes, {
       expectedStat: st,
       stateDir: ctx?.stateDir,
@@ -140,7 +163,7 @@ export async function workspaceEdit(args = {}, ctx = {}) {
       signal,
     });
 
-    const syntaxErr = await checkSyntax(targetPath, edited.text, signal);
+    const syntaxErr = preStrict ? null : await checkSyntax(targetPath, edited.text, signal);
     const lineCount = indexLines(edited.text).length;
     const repLabel = edited.replacements === 1 ? '1 replacement' : `${edited.replacements} replacements`;
     const relocatedCount = edited.results.filter(r => r.relocated).length;
@@ -152,7 +175,7 @@ export async function workspaceEdit(args = {}, ctx = {}) {
 
     const lines = [capAnchor(`EDIT ${displayPath} (${repLabel}, ${lineCount} lines${extras ? `, ${extras}` : ''})`)];
     if (syntaxErr) lines.push(`syntax: ${syntaxErr}`);
-    const backup = criticalBackupLine(targetPath, displayPath, res.preimage);
+    const backup = receiptBackupLine(targetPath, displayPath, res.preimage);
     if (backup) lines.push(backup);
     if (edited.contextPreview !== undefined) lines.push(edited.contextPreview);
     return lines.join('\n');

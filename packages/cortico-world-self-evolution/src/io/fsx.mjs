@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { appendFile, mkdir, open, readFile, rename, rm, stat, unlink } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, rm, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -51,7 +51,10 @@ async function writeBlobIfMissing(stateDir, hash, buf) {
   await mkdir(dirname(dest), { recursive: true });
   try {
     const h = await open(dest, 'wx', 0o600);
-    try { await h.writeFile(buf); } finally { await h.close(); }
+    try {
+      await h.writeFile(buf);
+      await h.sync();
+    } finally { await h.close(); }
   } catch (err) { if (err?.code !== 'EEXIST') throw err; }
 }
 
@@ -77,20 +80,26 @@ function makeEntry(targetPath, op, prev, nextBuf) {
   };
 }
 
-async function appendJournal(stateDir, entry) {
+async function appendJournal(stateDir, entry, { sync = true } = {}) {
   const jPath = journalPath(stateDir);
   await mkdir(dirname(jPath), { recursive: true });
-  await appendFile(jPath, JSON.stringify(entry) + '\n', 'utf8');
+  const h = await open(jPath, 'a', 0o600);
+  try {
+    await h.writeFile(JSON.stringify(entry) + '\n', 'utf8');
+    if (sync) await h.sync();
+  } finally {
+    await h.close();
+  }
   return entry;
 }
 
-/** Save preimage blob (if file exists) and append an entry to <stateDir>/preimage/journal.jsonl. */
+/** Save preimage blob (if file exists) and append a committed entry to <stateDir>/preimage/journal.jsonl. */
 export async function recordPreimage(stateDir, targetPath, newBytes, opOrOpts = 'write') {
   const op = typeof opOrOpts === 'string' ? opOrOpts : (opOrOpts?.op ?? 'write');
   const prev = await snapshotTarget(targetPath);
   if (prev.existed) await writeBlobIfMissing(stateDir, prev.hash, prev.bytes);
   const nextBuf = newBytes == null ? null : (Buffer.isBuffer(newBytes) ? newBytes : Buffer.from(newBytes));
-  return appendJournal(stateDir, makeEntry(targetPath, op, prev, nextBuf));
+  return appendJournal(stateDir, { ...makeEntry(targetPath, op, prev, nextBuf), status: 'committed' });
 }
 
 function assertExpectedStat(targetPath, expectedStat, curStat) {
@@ -100,8 +109,8 @@ function assertExpectedStat(targetPath, expectedStat, curStat) {
   if (exp !== act) throw new Error(`WORKSPACE_CONFLICT: ${targetPath} changed (expected=${exp}, actual=${act})`);
 }
 
-/** Atomically replace targetPath via same-dir temp file + rename, verifying expectedStat before overwrite. */
-export async function atomicReplace(targetPath, bytes, { expectedStat, mode, stateDir, op = 'write', signal } = {}) {
+/** Atomically replace targetPath via same-dir temp file + WAL preimage + rename, verifying expectedStat before overwrite. */
+export async function atomicReplace(targetPath, bytes, { expectedStat, mode, stateDir, op = 'write', signal, _rename } = {}) {
   signal?.throwIfAborted();
   const absPath = resolve(targetPath);
   const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes);
@@ -112,6 +121,7 @@ export async function atomicReplace(targetPath, bytes, { expectedStat, mode, sta
   await mkdir(dir, { recursive: true });
   const temp = join(dir, `.wse-${randomUUID().slice(0, 8)}.tmp`);
   const targetMode = mode !== undefined ? mode : (pre ? Number(pre.mode & 0o7777n) : 0o644);
+  const renameImpl = _rename ?? rename;
   const handle = await open(temp, 'wx', 0o600);
   try {
     try {
@@ -124,52 +134,106 @@ export async function atomicReplace(targetPath, bytes, { expectedStat, mode, sta
     const cur = await statFile(absPath);
     assertExpectedStat(absPath, expectedStat, cur);
     const prev = stateDir ? await snapshotTarget(absPath, cur) : null;
-    if (prev?.existed) await writeBlobIfMissing(stateDir, prev.hash, prev.bytes);
-    await rename(temp, absPath);
+    let entry;
+    if (stateDir) {
+      if (prev.existed) await writeBlobIfMissing(stateDir, prev.hash, prev.bytes);
+      entry = makeEntry(absPath, op, prev, buf);
+      // Persist WAL pending entry before rename so crash recovery never loses the preimage record.
+      await appendJournal(stateDir, { ...entry, status: 'pending' });
+    }
+    try {
+      await renameImpl(temp, absPath);
+    } catch (renameErr) {
+      await unlink(temp).catch(() => {});
+      if (entry) {
+        await appendJournal(stateDir, { id: entry.id, ts: new Date().toISOString(), status: 'aborted', path: entry.path }).catch(() => {});
+      }
+      throw renameErr;
+    }
     const afterStat = await statFile(absPath);
-    const preimage = stateDir ? await appendJournal(stateDir, makeEntry(absPath, op, prev, buf)) : undefined;
-    return { path: absPath, stat: afterStat, version: statVersion(afterStat), preimage };
+    if (entry) {
+      await appendJournal(stateDir, { id: entry.id, ts: new Date().toISOString(), status: 'committed' });
+      entry = { ...entry, status: 'committed' };
+    }
+    return { path: absPath, stat: afterStat, version: statVersion(afterStat), preimage: entry };
   } catch (err) {
     await unlink(temp).catch(() => {});
     throw err;
   }
 }
 
-/** Read all preimage journal entries in chronological order. */
-export async function readJournal(stateDir) {
+/** Read preimage journal entries in chronological order (reconciling 2-phase WAL records). */
+export async function readJournal(stateDir, { includePending = false, includeAborted = false } = {}) {
   let raw;
   try { raw = await readFile(journalPath(stateDir), 'utf8'); }
   catch (err) { if (err?.code === 'ENOENT') return []; throw err; }
-  const entries = [];
+  const ordered = [];
+  const byId = new Map();
   for (const line of raw.split('\n')) {
     const s = line.trim();
     if (!s) continue;
-    try { entries.push(JSON.parse(s)); } catch { /* ignore truncated tail line */ }
+    let obj;
+    try { obj = JSON.parse(s); } catch { continue; /* ignore truncated tail line */ }
+    if (!obj || typeof obj !== 'object') continue;
+    if (obj.status === 'pending') {
+      const rec = { ...obj, status: 'pending' };
+      if (rec.id) {
+        if (!byId.has(rec.id)) ordered.push(rec);
+        byId.set(rec.id, rec);
+      }
+    } else if (obj.status === 'committed') {
+      if (obj.id && byId.has(obj.id)) {
+        byId.get(obj.id).status = 'committed';
+      } else {
+        const rec = { ...obj, status: 'committed' };
+        if (rec.id) byId.set(rec.id, rec);
+        ordered.push(rec);
+      }
+    } else if (obj.status === 'aborted') {
+      if (obj.id && byId.has(obj.id)) {
+        byId.get(obj.id).status = 'aborted';
+      } else if (obj.id) {
+        const rec = { ...obj, status: 'aborted' };
+        byId.set(rec.id, rec);
+        ordered.push(rec);
+      }
+    } else {
+      const rec = { ...obj, status: 'committed' };
+      if (rec.id) byId.set(rec.id, rec);
+      ordered.push(rec);
+    }
   }
-  return entries;
+  return ordered.filter(e =>
+    e.status === 'committed'
+    || (includePending && e.status === 'pending')
+    || (includeAborted && e.status === 'aborted'),
+  );
 }
 
 /** List recent preimage journal entries (newest first). */
-export async function listChanges(stateDir, { limit = 20, path: filterPath } = {}) {
-  const entries = await readJournal(stateDir);
+export async function listChanges(stateDir, { limit = 20, path: filterPath, includePending = false } = {}) {
+  const entries = await readJournal(stateDir, { includePending });
   const target = filterPath ? resolvePath(process.cwd(), filterPath) : null;
   return (target ? entries.filter(e => e.path === target) : entries).reverse().slice(0, Math.max(0, limit));
 }
 
-async function resolveJournalEntry(stateDir, targetOrId) {
+async function resolveJournalEntry(stateDir, targetOrId, { allowPending = false } = {}) {
   if (typeof targetOrId !== 'string' || !targetOrId.trim()) throw new TypeError('targetOrId is required');
-  const entries = await readJournal(stateDir);
+  const entries = await readJournal(stateDir, { includePending: allowPending });
   const byId = entries.findLast(e => e.id === targetOrId);
   if (byId) return byId;
   const target = resolvePath(process.cwd(), targetOrId);
   const byPath = entries.findLast(e => e.path === target || e.path === targetOrId);
-  if (!byPath) throw new Error(`WSE_PREIMAGE_NOT_FOUND: ${targetOrId}`);
-  return byPath;
+  if (byPath) return byPath;
+  const all = await readJournal(stateDir, { includePending: true, includeAborted: true });
+  const uncommitted = all.findLast(e => e.id === targetOrId);
+  if (uncommitted) throw new Error(`WSE_PREIMAGE_UNCOMMITTED: ${targetOrId} (status=${uncommitted.status})`);
+  throw new Error(`WSE_PREIMAGE_NOT_FOUND: ${targetOrId}`);
 }
 
 /** Restore a file to its recorded preimage while appending a reversible undo journal entry. */
-export async function restorePreimage(stateDir, targetOrId) {
-  const entry = await resolveJournalEntry(stateDir, targetOrId);
+export async function restorePreimage(stateDir, targetOrId, { allowPending = false } = {}) {
+  const entry = await resolveJournalEntry(stateDir, targetOrId, { allowPending });
   return withPathLock(entry.path, async () => {
     if (entry.existed) {
       let prevBytes;
@@ -180,9 +244,16 @@ export async function restorePreimage(stateDir, targetOrId) {
     }
     const cur = await snapshotTarget(entry.path);
     if (cur.existed) await writeBlobIfMissing(stateDir, cur.hash, cur.bytes);
-    await rm(entry.path, { force: true });
-    const undoEntry = await appendJournal(stateDir, makeEntry(entry.path, 'undo', cur, null));
-    return { action: 'removed', path: entry.path, entry, undoEntry };
+    const baseUndo = makeEntry(entry.path, 'undo', cur, null);
+    await appendJournal(stateDir, { ...baseUndo, status: 'pending' });
+    try {
+      await rm(entry.path, { force: true });
+    } catch (err) {
+      await appendJournal(stateDir, { id: baseUndo.id, ts: new Date().toISOString(), status: 'aborted', path: baseUndo.path }).catch(() => {});
+      throw err;
+    }
+    await appendJournal(stateDir, { id: baseUndo.id, ts: new Date().toISOString(), status: 'committed' });
+    return { action: 'removed', path: entry.path, entry, undoEntry: { ...baseUndo, status: 'committed' } };
   });
 }
 
@@ -194,8 +265,8 @@ function fallbackLineDiff(oldText, newText, oldLabel, newLabel) {
 }
 
 /** Diff a recorded preimage against the current on-disk file (unified diff). */
-export async function diffPreimage(stateDir, targetOrId) {
-  const entry = await resolveJournalEntry(stateDir, targetOrId);
+export async function diffPreimage(stateDir, targetOrId, { allowPending = false } = {}) {
+  const entry = await resolveJournalEntry(stateDir, targetOrId, { allowPending });
   const preFile = entry.existed ? blobPath(stateDir, entry.prevHash) : '/dev/null';
   const preBuf = entry.existed ? await readFile(preFile) : Buffer.alloc(0);
   const curStat = await statFile(entry.path);

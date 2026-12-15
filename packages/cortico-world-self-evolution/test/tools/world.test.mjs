@@ -1,20 +1,20 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdtempSync } from 'node:fs';
 import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { DEFAULT_MAX_LOG_BYTES, DEFAULT_WAIT_SEC, defaults, parseConfig } from '../../src/config.mjs';
+import { DEFAULT_MAX_LOG_BYTES, DEFAULT_WAIT_SEC, defaults, legacyConfigKeys, parseConfig } from '../../src/config.mjs';
 import { cleanupSystemdService, probeSystemdService } from '../../src/io/proc.mjs';
 import { describeWorkspaceTools, getWorkspaceSpecs } from '../../src/specs.mjs';
 import { workspaceSearch } from '../../src/tools/search.mjs';
 import worldDef, { createWorld } from '../../src/world.mjs';
 
 function makeEnv(t) {
-  const base = mkdtempSync(join(tmpdir(), 'wse-world-test-'));
+  const base = mkdtempSync(join(tmpdir(), 'w-'));
   t.after(() => rm(base, { recursive: true, force: true }));
-  const rootDir = join(base, 'workspace');
+  const rootDir = join(base, 'ws');
   const stateDir = join(base, 'state');
   const envDir = join(base, 'bot');
   return { base, rootDir, stateDir, envDir };
@@ -41,7 +41,7 @@ test('specs.mjs satisfies <=30 top-level params, 42000 read cap, and zero gatewa
   assert.equal(readSpec.maxResultChars, 42_000);
   assert.match(readSpec.description, /#fn/);
   assert.match(readSpec.description, /#symbol/);
-  // W4: budget description must not list concrete default byte numbers
+  // budget description must not list concrete default byte numbers
   assert.doesNotMatch(readSpec.parameters.properties.budget.description, /12000|32000/);
 
   const serialized = JSON.stringify(specs);
@@ -63,9 +63,11 @@ test('ENV_PROMPT.md renders <=400c without SKILL.md instruction and parseConfig 
 
   const cfg = parseConfig({ rootDir, stateDir, envDir });
   assert.equal(cfg.withHash, true);
+  assert.equal(cfg.strictCritical, true);
   assert.equal(cfg.maxLogBytes, DEFAULT_MAX_LOG_BYTES);
   assert.equal(cfg.defaultWaitSec, DEFAULT_WAIT_SEC);
   assert.equal(DEFAULT_WAIT_SEC, 10);
+  assert.equal(parseConfig({ rootDir, stateDir, envDir, cfg: { strictCritical: false } }).strictCritical, false);
 
   const world = createWorld({ rootDir, stateDir, envDir });
   t.after(() => world.stop());
@@ -104,6 +106,72 @@ test('ENV_PROMPT.md renders <=400c without SKILL.md instruction and parseConfig 
   // Cortico WorldContext shape with disabled execute filters run/job specs
   const roCfg = parseConfig({ cfg: { root: rootDir, allowExecute: false }, botDir: envDir, dataDir: stateDir });
   assert.deepEqual(getWorkspaceSpecs(roCfg).map(s => s.name), ['workspace_read', 'workspace_edit', 'workspace_write', 'workspace_search']);
+});
+
+test('2.x detection reads only known own keys from both config layers and preserves 3.x toggles', async t => {
+  const cfg = Object.assign(Object.create({ mode: 'inherited' }), { allowWrite: false });
+  assert.deepEqual(legacyConfigKeys({ cfg }), []);
+  const keys = ['mode', 'allowShell', 'allowExec', 'sandbox', 'sandboxMode', 'allowSkills', 'applyGate', 'workspaceRoot', 'allowedRoots'];
+  for (const key of keys) {
+    assert.deepEqual(legacyConfigKeys({ [key]: false, cfg: { [key]: null } }), [key]);
+  }
+  const env = makeEnv(t);
+  const warn = t.mock.method(console, 'warn', () => {});
+  for (const config of [defaults(), cfg]) {
+    const world = createWorld({ ...env, cfg: config });
+    await world.start();
+    assert.equal(world.config.permissions.has('write'), config.allowWrite);
+    await world.stop();
+  }
+  assert.equal(warn.mock.callCount(), 0);
+  assert.equal(existsSync(join(env.stateDir, 'v3-migration-warned.flag')), false);
+});
+
+test('migration notice starts asynchronously, lists keys only and deduplicates concurrent starts and restarts per stateDir', async t => {
+  const env = makeEnv(t);
+  const ctx = { ...env, allowExec: false, cfg: { sandbox: true, workspaceRoot: 'ignored-value' } };
+  const warn = t.mock.method(console, 'warn', () => {});
+  worldDef.preflight(ctx);
+  const worlds = [createWorld(ctx), createWorld(ctx)];
+  await Promise.all(worlds.map(world => world.start()));
+  assert.equal(warn.mock.callCount(), 0);
+  for (const world of worlds) {
+    assert.deepEqual([...world.config.permissions], ['read', 'write', 'execute']);
+    assert.equal(world.config.rootDir, env.rootDir);
+    assert.equal(world.tools().length, 6);
+    await world.stop();
+  }
+  const flag = join(env.stateDir, 'v3-migration-warned.flag');
+  assert.equal(await readFile(flag, 'utf8'), '');
+  assert.equal(warn.mock.callCount(), 1);
+  const [message] = warn.mock.calls[0].arguments;
+  assert.match(message, /2\.x.*allowExec, sandbox, workspaceRoot.*3\.x.*顺手优先.*默认开放宿主机工作区与命令执行.*cortico-world-super-agent/);
+  assert.doesNotMatch(message, /ignored-value|[\r\n]/);
+  const restart = createWorld(ctx);
+  await restart.start();
+  await restart.stop();
+  assert.equal(warn.mock.callCount(), 1);
+  const other = createWorld({ ...ctx, stateDir: join(env.base, 'other'), allowWrite: false });
+  await other.start();
+  assert.equal(other.config.permissions.has('write'), false);
+  await other.stop();
+  assert.equal(warn.mock.callCount(), 2);
+  assert.match(warn.mock.calls[1].arguments[0], /workspaceRoot, allowWrite.*allowWrite 仍有效/);
+});
+
+test('unwritable migration flag falls back to one in-process warning without blocking startup', async t => {
+  const env = makeEnv(t);
+  await writeFile(env.stateDir, 'occupied');
+  const warn = t.mock.method(console, 'warn', () => {});
+  for (let i = 0; i < 2; i++) {
+    const world = createWorld({ ...env, cfg: { mode: 'legacy' } });
+    await world.start();
+    assert.ok(world.handlers.has('workspace_run'));
+    await world.stop();
+  }
+  assert.equal(await readFile(env.stateDir, 'utf8'), 'occupied');
+  assert.equal(warn.mock.callCount(), 1);
+  assert.match(warn.mock.calls[0].arguments[0], /2\.x.*mode/);
 });
 
 test('world wires workspace_search to JobManager for soft-timeout backgrounding', async t => {
@@ -271,6 +339,29 @@ test('World reload preserves running systemd-service jobs and allows wait/cancel
   const waited = await w2.handlers.get('workspace_job')({ action: 'wait', id: jobId, wait: 5 });
   assert.match(waited.split('\n')[0], new RegExp(`^JOB ${jobId} done exit=9 \\(`));
   assert.match(waited, /WORLD_RELOAD_OK/);
+
+  // Surviving systemd-service job also pushes completion wake event automatically without calling wait()
+  const bgNotifyOut = await w2.handlers.get('workspace_run')({ script: 'sleep 0.25; echo WORLD_RELOAD_AUTO_WAKE; exit 6', wait: 0 });
+  const notifyJobId = bgNotifyOut.match(/^RUN bg id=(\S+)/)[1];
+  t.after(async () => {
+    const rec = JSON.parse(await readFile(join(stateDir, 'wse-state', 'jobs', `${notifyJobId}.json`), 'utf8').catch(() => '{}'));
+    if (rec.unit) await cleanupSystemdService(rec.unit);
+  });
+  await w2.stop();
+
+  const reloadEvents = [];
+  const w3 = createWorld({ rootDir, stateDir, envDir, useScope: true });
+  t.after(() => w3.stop({ cancelAll: true }));
+  await w3.start({ pushEvent: async e => reloadEvents.push(e) });
+
+  for (let i = 0; i < 60 && reloadEvents.length === 0; i++) await sleep(25);
+  assert.equal(reloadEvents.length, 1);
+  assert.equal(reloadEvents[0].meta.jobId, notifyJobId);
+  assert.equal(reloadEvents[0].meta.code, 6);
+  assert.match(reloadEvents[0].text, new RegExp(`^JOB ${notifyJobId} done exit=6 \\(`));
+  assert.match(reloadEvents[0].text, /WORLD_RELOAD_AUTO_WAKE/);
+  await sleep(100);
+  assert.equal(reloadEvents.length, 1);
 });
 
 test('World exposes stateful session execution, secret redaction across sessions, and stop() cleanup', async t => {

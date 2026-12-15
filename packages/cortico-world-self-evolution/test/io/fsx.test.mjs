@@ -182,9 +182,103 @@ test('bin/wse.mjs CLI changed / diff / undo work end-to-end', async t => {
   );
 });
 
-test('W1: bin/wse.mjs prints searched stateDir when no preimage changes exist', async t => {
+test('bin/wse.mjs prints searched stateDir when no preimage changes exist', async t => {
   const emptyState = join(makeTempDir(t), 'empty-state');
   const res = await execFileAsync(process.execPath, [CLI, '--state-dir', emptyState, 'changed']);
   assert.match(res.stdout, /No preimage changes recorded/);
   assert.ok(res.stdout.includes(emptyState), `expected stateDir in output: ${res.stdout}`);
+});
+
+test('atomicReplace writes WAL pending before rename, commits after rename, and isolates aborted/uncommitted records', async t => {
+  const dir = makeTempDir(t);
+  const stateDir = join(dir, 'state');
+  const file = join(dir, 'wal.txt');
+  const jFile = join(stateDir, 'preimage', 'journal.jsonl');
+
+  await writeFile(file, 'initial-v1\n', 'utf8');
+
+  // 1) Observe journal state INSIDE _rename before rename finishes
+  let pendingDuringRename = null;
+  const rOk = await atomicReplace(file, 'updated-v2\n', {
+    stateDir,
+    op: 'edit',
+    _rename: async (src, dst) => {
+      const raw = await readFile(jFile, 'utf8');
+      const lines = raw.trim().split('\n').map(l => JSON.parse(l));
+      pendingDuringRename = lines.at(-1);
+      const { rename } = await import('node:fs/promises');
+      return rename(src, dst);
+    },
+  });
+  assert.equal(pendingDuringRename?.status, 'pending');
+  assert.equal(pendingDuringRename?.id, rOk.preimage.id);
+  assert.equal(rOk.preimage.status, 'committed');
+  assert.equal(await readFile(file, 'utf8'), 'updated-v2\n');
+  assert.equal((await readJournal(stateDir)).length, 1);
+
+  // 2) Simulated rename failure cleans temp file, keeps original file intact, and marks WAL aborted
+  await assert.rejects(
+    atomicReplace(file, 'failed-v3\n', {
+      stateDir,
+      op: 'write',
+      _rename: async () => {
+        throw Object.assign(new Error('EIO: simulated rename failure'), { code: 'EIO' });
+      },
+    }),
+    /simulated rename failure/,
+  );
+  assert.equal(await readFile(file, 'utf8'), 'updated-v2\n');
+  const dirEntries = await (await import('node:fs/promises')).readdir(dir);
+  assert.equal(dirEntries.some(n => n.startsWith('.wse-')), false);
+
+  const committedOnly = await readJournal(stateDir);
+  assert.equal(committedOnly.length, 1);
+  assert.equal(committedOnly[0].id, rOk.preimage.id);
+
+  const withAborted = await readJournal(stateDir, { includeAborted: true });
+  assert.equal(withAborted.length, 2);
+  assert.equal(withAborted[1].status, 'aborted');
+  await assert.rejects(restorePreimage(stateDir, withAborted[1].id), /WSE_PREIMAGE_UNCOMMITTED/);
+
+  // 3) Uncommitted pending record (e.g. crash before commit) is excluded by default readJournal/undo
+  let crashedId;
+  await assert.rejects(
+    atomicReplace(file, 'crashed-v3\n', {
+      stateDir,
+      op: 'edit',
+      _rename: async (src, dst) => {
+        const { rename } = await import('node:fs/promises');
+        await rename(src, dst);
+        throw new Error('CRASH_BEFORE_COMMIT');
+      },
+    }),
+    /CRASH_BEFORE_COMMIT/,
+  );
+  // Note: catch handler appended aborted; append a raw dangling pending record to simulate hard SIGKILL crash
+  const rawBefore = await readFile(jFile, 'utf8');
+  const { appendFile } = await import('node:fs/promises');
+  crashedId = 'crash-pending-1';
+  await appendFile(jFile, JSON.stringify({
+    id: crashedId,
+    ts: new Date().toISOString(),
+    path: file,
+    op: 'edit',
+    prevHash: rOk.preimage.newHash,
+    prevSize: Buffer.byteLength('updated-v2\n'),
+    prevMode: 0o644,
+    existed: true,
+    newHash: null,
+    newSize: 0,
+    status: 'pending',
+  }) + '\n', 'utf8');
+  assert.ok(rawBefore.length > 0);
+  assert.equal((await readJournal(stateDir)).some(e => e.id === crashedId), false);
+  assert.equal((await readJournal(stateDir, { includePending: true })).find(e => e.id === crashedId)?.status, 'pending');
+  await assert.rejects(restorePreimage(stateDir, crashedId), /WSE_PREIMAGE_UNCOMMITTED/);
+
+  // 4) Opt-in allowPending recovery restores preimage if crash occurred after rename before commit
+  await writeFile(file, 'crashed-after-rename\n', 'utf8');
+  const recovered = await restorePreimage(stateDir, crashedId, { allowPending: true });
+  assert.equal(recovered.action, 'restored');
+  assert.equal(await readFile(file, 'utf8'), 'updated-v2\n');
 });

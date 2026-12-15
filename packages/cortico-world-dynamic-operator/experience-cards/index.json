@@ -1,0 +1,230 @@
+{
+  "schemaVersion": 1,
+  "tokenBudgetMax": 350,
+  "tokenEstimator": "Math.ceil(cjk * 0.6 + other * 0.3)",
+  "baselineReference": {
+    "totalCalls": 44581,
+    "totalRounds": 27102,
+    "failedCalls": 765,
+    "episodesRawEvents": 89,
+    "episodesUniqueTasks": 32
+  },
+  "cards": [
+    {
+      "id": "workspace-shell",
+      "file": "workspace-shell.md",
+      "title": "Workspace Shell & Jobs",
+      "applicableTools": [
+        "workspace_run",
+        "workspace_job"
+      ],
+      "rawChars": 1125,
+      "rawTokens": 338,
+      "formattedChars": 891,
+      "formattedTokens": 268,
+      "withinBudget": true,
+      "sourceStatsAnchor": {
+        "workspaceRun": {
+          "tool": "workspace_run",
+          "calls": 18434,
+          "sharePct": 41.35,
+          "failedCalls": 173,
+          "failureRatePct": 0.94
+        },
+        "workspaceJob": {
+          "tool": "workspace_job",
+          "calls": 2172,
+          "sharePct": 4.87,
+          "failedCalls": 1,
+          "failureRatePct": 0.05
+        },
+        "invalidContinueToolCalls": 11,
+        "suspiciousFidelityCalls": 349,
+        "dollarGlueHits": 776,
+        "escapedPercentHits": 427,
+        "emptyTail0bCount": 11,
+        "emptyTailShareOfTailsPct": 55,
+        "maxEmptyTailStreak": 2
+      }
+    },
+    {
+      "id": "workspace-edit",
+      "file": "workspace-edit.md",
+      "title": "Anchored File Edit & Syntax",
+      "applicableTools": [
+        "workspace_read",
+        "workspace_edit",
+        "workspace_write",
+        "workspace_search"
+      ],
+      "rawChars": 1159,
+      "rawTokens": 348,
+      "formattedChars": 854,
+      "formattedTokens": 257,
+      "withinBudget": true,
+      "sourceStatsAnchor": {
+        "workspaceRead": {
+          "tool": "workspace_read",
+          "calls": 5017,
+          "sharePct": 11.25,
+          "failedCalls": 77,
+          "failureRatePct": 1.53
+        },
+        "workspaceEdit": {
+          "tool": "workspace_edit",
+          "calls": 1494,
+          "sharePct": 3.35,
+          "failedCalls": 96,
+          "failureRatePct": 6.43
+        },
+        "workspaceWrite": {
+          "tool": "workspace_write",
+          "calls": 1616,
+          "sharePct": 3.62,
+          "failedCalls": 13,
+          "failureRatePct": 0.8
+        },
+        "workspaceSearch": {
+          "tool": "workspace_search",
+          "calls": 581,
+          "sharePct": 1.3,
+          "failedCalls": 6,
+          "failureRatePct": 1.03
+        },
+        "syntaxGateHits": 8,
+        "rewriteReworkEst": 90
+      }
+    },
+    {
+      "id": "delegation-peer",
+      "file": "delegation-peer.md",
+      "title": "Peer Delegation & Handoff",
+      "applicableTools": [
+        "dispatch",
+        "peer_report",
+        "workagent_submit"
+      ],
+      "rawChars": 1161,
+      "rawTokens": 349,
+      "formattedChars": 874,
+      "formattedTokens": 263,
+      "withinBudget": true,
+      "sourceStatsAnchor": {
+        "peerReport": {
+          "tool": "peer_report",
+          "calls": 245,
+          "sharePct": 0.55,
+          "failedCalls": 4,
+          "failureRatePct": 1.63
+        },
+        "episodesRawEvents": 89,
+        "episodesUniqueTasks": 32,
+        "totalAttempts": 36,
+        "retryTasks": 4,
+        "cancelledAttempts": 6,
+        "totalWallSumSec": 99337.9,
+        "rootCauseBreakdown": {
+          "seeded_baseline": 5,
+          "upstream_502_504_disconnect": 4,
+          "retry_handoff_succeeded": 4,
+          "operator_stop_or_reassign": 1,
+          "hop_budget_exhausted": 1
+        }
+      }
+    },
+    {
+      "id": "intentions-and-state",
+      "file": "intentions-and-state.md",
+      "title": "Optimistic-Lock State & Intentions",
+      "applicableTools": [
+        "state_intentions"
+      ],
+      "rawChars": 1153,
+      "rawTokens": 346,
+      "formattedChars": 879,
+      "formattedTokens": 264,
+      "withinBudget": true,
+      "sourceStatsAnchor": {
+        "stateIntentions": {
+          "tool": "state_intentions",
+          "calls": 1766,
+          "sharePct": 3.96,
+          "failedCalls": 221,
+          "failureRatePct": 12.51
+        },
+        "dominantFailureCategory": "optimistic_lock_revision_conflict",
+        "dominantFailureSharePct": 98.64
+      }
+    },
+    {
+      "id": "browser-and-network",
+      "file": "browser-and-network.md",
+      "title": "Isolated Browser & Net Probes",
+      "applicableTools": [
+        "browser-session",
+        "reach_session",
+        "reach_search",
+        "reach_read",
+        "web_search"
+      ],
+      "rawChars": 1141,
+      "rawTokens": 343,
+      "formattedChars": 845,
+      "formattedTokens": 254,
+      "withinBudget": true,
+      "sourceStatsAnchor": {
+        "reachSession": {
+          "tool": "reach_session",
+          "calls": 14,
+          "sharePct": 0.03,
+          "failedCalls": 3,
+          "failureRatePct": 21.43
+        },
+        "reachSearch": {
+          "tool": "reach_search",
+          "calls": 61,
+          "sharePct": 0.14,
+          "failedCalls": 3,
+          "failureRatePct": 4.92
+        },
+        "reachRead": {
+          "tool": "reach_read",
+          "calls": 62,
+          "sharePct": 0.14,
+          "failedCalls": 3,
+          "failureRatePct": 4.84
+        },
+        "webSearch": {
+          "tool": "web_search",
+          "calls": 475,
+          "sharePct": 1.07,
+          "failedCalls": 0,
+          "failureRatePct": 0
+        }
+      }
+    },
+    {
+      "id": "ops-verification",
+      "file": "ops-verification.md",
+      "title": "Ops Cold Backup & Verify",
+      "applicableTools": [
+        "workspace_edit",
+        "workspace_write",
+        "workspace_run",
+        "wse"
+      ],
+      "rawChars": 1150,
+      "rawTokens": 345,
+      "formattedChars": 883,
+      "formattedTokens": 265,
+      "withinBudget": true,
+      "sourceStatsAnchor": {
+        "totalCalls": 44581,
+        "duplicateCalls": 609,
+        "duplicatePct": 1.37,
+        "totalReceiptChars": 152085345,
+        "p95DurMs": 14310
+      }
+    }
+  ]
+}

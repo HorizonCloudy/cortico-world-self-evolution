@@ -44,10 +44,10 @@ index 4d56c05..1e95671 100644
      }
    }
  
-diff --git a/test/w395-host-synergy.test.mjs b/test/w395-host-synergy.test.mjs
+diff --git a/test/host-synergy.test.mjs b/test/host-synergy.test.mjs
 index 6263031..8875ee8 100644
---- a/test/w395-host-synergy.test.mjs
-+++ b/test/w395-host-synergy.test.mjs
+--- a/test/host-synergy.test.mjs
++++ b/test/host-synergy.test.mjs
 @@ -418,3 +418,36 @@ test('Synergy 3 (GW-02): MainLoop forwards ToolCallContext.integrity across runT
    assert.match(typesSrc, /integrity\?:\s*'clean'\s*\|\s*'resynced';/);
    assert.match(typesSrc, /maxResultChars\?:\s*number;/);

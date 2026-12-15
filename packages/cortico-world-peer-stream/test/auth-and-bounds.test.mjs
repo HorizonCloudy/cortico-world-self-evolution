@@ -158,7 +158,7 @@ describe('Cortico World API 6 & package manifest contract', () => {
     assert.equal(pkgJson.dependencies, undefined);
     assert.equal(pkgJson.cortico.kind, 'world');
     assert.equal(pkgJson.cortico.api, 6);
-    assert.equal(pkgJson.cortico.displayName, 'Peer Stream');
+    assert.equal(pkgJson.cortico.displayName, '自我进化 · 反向汇报');
 
     const defaults = worldDef.defaults();
     assert.equal(defaults.enabled, false);

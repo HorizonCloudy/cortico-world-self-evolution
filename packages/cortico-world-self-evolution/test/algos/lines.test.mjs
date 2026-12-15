@@ -104,7 +104,7 @@ test('formatAnchoredLines renders N:hh|text or N|text within strict UTF-8 byte b
   });
 });
 
-test('W2: formatAnchoredLines clips >400B lines to ~240B preserving full-line hash, and skips clipping when <=3 lines', () => {
+test('formatAnchoredLines clips >400B lines to ~240B preserving full-line hash, and skips clipping when <=3 lines', () => {
   const longLine = 'const meta = "' + 'A'.repeat(500) + '";';
   const fullHash = lineHash(longLine);
   const doc = indexLines(['short1', longLine, 'short3', 'short4'].join('\n'));

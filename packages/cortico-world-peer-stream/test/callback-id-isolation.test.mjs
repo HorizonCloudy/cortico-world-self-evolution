@@ -80,21 +80,21 @@ describe('v0.2.2 callback ID isolation & retry idempotency', () => {
   it('formats callback IDs with sanitized workerTag, epoch, and kind while remaining backward-compatible when omitted', () => {
     assert.equal(sanitizeWorkerTag('  worker/7811/alpha! '), 'worker-7811-alpha');
     assert.equal(
-      buildMainCallbackPayload({ taskId: 'w317-task', seq: 1, status: 'done', hop: 1, maxHops: 10, epoch: 13, workerTag: 'p7811', summary: 'ok' }).id,
-      'peer-worker-p7811-e13-w317-task-r1',
+      buildMainCallbackPayload({ taskId: 'callback-task', seq: 1, status: 'done', hop: 1, maxHops: 10, epoch: 13, workerTag: 'p7811', summary: 'ok' }).id,
+      'peer-worker-p7811-e13-callback-task-r1',
     );
     assert.equal(
-      buildNeedsContinuePayload({ taskId: 'w317-task', seq: 1, hop: 1, maxHops: 10, epoch: 13, workerTag: 'p7812' }).id,
-      'peer-worker-p7812-e13-w317-task-nc1',
+      buildNeedsContinuePayload({ taskId: 'callback-task', seq: 1, hop: 1, maxHops: 10, epoch: 13, workerTag: 'p7812' }).id,
+      'peer-worker-p7812-e13-callback-task-nc1',
     );
     // Without workerTag -> degrades cleanly to peer-worker-e<epoch>-<taskId>-<kind><seq>
     assert.equal(
-      buildCallbackId({ epoch: 4, taskId: 'w317-task', seq: 2, kind: 'r' }),
-      'peer-worker-e4-w317-task-r2',
+      buildCallbackId({ epoch: 4, taskId: 'callback-task', seq: 2, kind: 'r' }),
+      'peer-worker-e4-callback-task-r2',
     );
     assert.equal(
-      buildCallbackId({ epoch: 4, taskId: 'w317-task', seq: 2, kind: 'nc' }),
-      'peer-worker-e4-w317-task-nc2',
+      buildCallbackId({ epoch: 4, taskId: 'callback-task', seq: 2, kind: 'nc' }),
+      'peer-worker-e4-callback-task-nc2',
     );
     // Without workerTag and without epoch -> preserves legacy format for report
     assert.equal(
@@ -130,7 +130,7 @@ describe('v0.2.2 callback ID isolation & retry idempotency', () => {
     const d1 = await fetch(`http://127.0.0.1:${port1}/v1/tasks`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-      body: JSON.stringify({ taskId: 'shared-w317-task', kind: 'dispatch', text: 'Run on worker 1' }),
+      body: JSON.stringify({ taskId: 'shared-callback-task', kind: 'dispatch', text: 'Run on worker 1' }),
     });
     assert.equal(d1.status, 200);
     w1.onRunPhase({ state: 'model', round: 1 });
@@ -138,23 +138,23 @@ describe('v0.2.2 callback ID isolation & retry idempotency', () => {
     await sleep(90);
     assert.equal(mainBrain.messages.length, 1);
     const idFromW1 = mainBrain.messages[0].id;
-    assert.equal(idFromW1, `peer-worker-p${port1}-e1-shared-w317-task-nc1`);
+    assert.equal(idFromW1, `peer-worker-p${port1}-e1-shared-callback-task-nc1`);
 
     // Main brain reassigns the exact same taskId to Worker 2 (simulating 7811) -> reports done with seq=1
     const d2 = await fetch(`http://127.0.0.1:${port2}/v1/tasks`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
-      body: JSON.stringify({ taskId: 'shared-w317-task', kind: 'dispatch', text: 'Reassigned to worker 2' }),
+      body: JSON.stringify({ taskId: 'shared-callback-task', kind: 'dispatch', text: 'Reassigned to worker 2' }),
     });
     assert.equal(d2.status, 200);
     const [tool2] = w2.tools();
     const rep2 = JSON.parse(await tool2.handler({
-      taskId: 'shared-w317-task',
+      taskId: 'shared-callback-task',
       status: 'done',
       summary: 'Completed on worker 2',
     }));
     assert.equal(rep2.ok, true);
-    assert.equal(rep2.id, `peer-worker-p${port2}-e1-shared-w317-task-r1`);
+    assert.equal(rep2.id, `peer-worker-p${port2}-e1-shared-callback-task-r1`);
     assert.notEqual(rep2.id, idFromW1);
     assert.equal(mainBrain.messages.length, 2);
   });

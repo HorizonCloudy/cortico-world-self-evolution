@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-peer-stream",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "type": "module",
   "description": "Zero-dependency Cortico World API 6 bridge for an independent worker event stream receiving dispatch/steer/cancel directives over loopback HTTP and reporting structured progress back to the main brain.",
   "repository": {
@@ -31,7 +31,7 @@
   "cortico": {
     "kind": "world",
     "api": 6,
-    "displayName": "Peer Stream",
+    "displayName": "自我进化 · 反向汇报",
     "describe": "describe.json",
     "tags": [
       "apps",
@@ -39,11 +39,11 @@
     ],
     "locales": {
       "zh": {
-        "displayName": "Peer Stream",
+        "displayName": "自我进化 · 反向汇报",
         "description": "面向主脑的独立副事件流回环桥：接收主脑派单（dispatch）、中途插话纠偏（steer）与取消（cancel）唤醒，并提供唯一向主脑回报进度的 peer_report 工具。"
       },
       "en": {
-        "displayName": "Peer Stream",
+        "displayName": "Self Evolution · Reverse Report",
         "description": "Loopback bridge for an independent worker event stream: receives main-brain dispatch/steer/cancel directives and exposes peer_report to report structured status back."
       }
     }

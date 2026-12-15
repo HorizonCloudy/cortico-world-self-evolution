@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { lineHash } from '../../src/algos/lines.mjs';
-import { restorePreimage, statFile, statVersion } from '../../src/io/fsx.mjs';
+import { readJournal, restorePreimage, statFile, statVersion } from '../../src/io/fsx.mjs';
 import { workspaceEdit, workspaceWrite } from '../../src/tools/edit.mjs';
 
 async function makeCtx(t) {
@@ -24,12 +25,17 @@ test('workspaceWrite supports create/replace/append/exec, ignores legacy overwri
   assert.match(w1.split('\n')[0], /^WRITE bin\/run\.sh \(\d+B, 2 lines, created, \+x\)$/);
   assert.equal(Number((await stat(join(ctx.rootDir, 'bin/run.sh'))).mode & 0o111) !== 0, true);
 
-  // Append + legacy executable alias + non-blocking syntax error
+  // Non-critical writes emit compact file-level preimage id + undo hint without touching line 0
+  assert.match(w1, /^preimage: id=([a-z0-9-]+) \(wse undo \1\)$/m);
+  const w1PreId = w1.match(/^preimage: id=([a-z0-9-]+) \(wse undo \1\)$/m)[1];
+
+  // Append + legacy executable alias + non-blocking syntax error on non-critical paths
   const w2 = await workspaceWrite({ path: 'broken.mjs', text: 'const a = 1;\n', executable: true }, ctx);
   assert.doesNotMatch(w2, /syntax:/);
   const wAppend = await workspaceWrite({ path: 'broken.mjs', text: 'const b = ;\n', append: true }, ctx);
   assert.match(wAppend.split('\n')[0], /^WRITE broken\.mjs \(\d+B, 2 lines, appended, syntax error\)$/);
   assert.match(wAppend, /^syntax: L2:11 /m);
+  assert.match(wAppend, /^preimage: id=([a-z0-9-]+) \(wse undo \1\)$/m);
   assert.equal(await readFile(join(ctx.rootDir, 'broken.mjs'), 'utf8'), 'const a = 1;\nconst b = ;\n');
 
   // Version check detects conflict
@@ -37,13 +43,34 @@ test('workspaceWrite supports create/replace/append/exec, ignores legacy overwri
   await assert.rejects(workspaceWrite({ path: 'broken.mjs', text: 'ok\n', version: '1:1:1' }, ctx), /WORKSPACE_CONFLICT/);
   const wVer = await workspaceWrite({ path: 'broken.mjs', text: 'export const ok = 1;\n', version: statVersion(st) }, ctx);
   assert.match(wVer.split('\n')[0], /^WRITE broken\.mjs \(\d+B, 1 lines, replaced\)$/);
+  assert.ok(w1PreId);
 
-  // Critical path emits preimage backup id + wse undo hint without blocking
+  // Critical path emits preimage backup id + wse undo hint, and rejects broken syntax BEFORE overwrite by default
   const crit = await workspaceWrite({ path: 'deployment-prod/config.json', text: '{"port": 8080}\n' }, ctx);
   assert.match(crit, /CRITICAL PATH BACKUP.*id=([a-z0-9-]+).*wse undo \1/);
-  const critBroken = await workspaceWrite({ path: 'deployment-prod/config.json', text: '{"port": }\n' }, ctx);
-  assert.match(critBroken, /^syntax: L1:/m);
-  assert.match(critBroken, /wse undo /);
+  const journalBeforeFail = await readJournal(ctx.stateDir);
+  await assert.rejects(
+    workspaceWrite({ path: 'deployment-prod/config.json', text: '{"port": }\n' }, ctx),
+    /WORKSPACE_SYNTAX_ERROR: deployment-prod\/config\.json \(L1:10 /,
+  );
+  // Original valid critical config and journal remain untouched, with zero leftover temp files
+  assert.equal(await readFile(join(ctx.rootDir, 'deployment-prod/config.json'), 'utf8'), '{"port": 8080}\n');
+  assert.equal((await readJournal(ctx.stateDir)).length, journalBeforeFail.length);
+  assert.equal((await readdir(join(ctx.rootDir, 'deployment-prod'))).some(n => n.startsWith('.wse-')), false);
+
+  // Brand-new critical path write failure leaves no broken file or temp directory behind
+  await assert.rejects(
+    workspaceWrite({ path: 'deployment-new/config.json', text: '{"bad": }\n' }, ctx),
+    /WORKSPACE_SYNTAX_ERROR/,
+  );
+  assert.equal(existsSync(join(ctx.rootDir, 'deployment-new')), false);
+
+  // Toggle strictCritical:false restores post-write syntax warning behavior when explicitly requested
+  const critNonStrict = await workspaceWrite({ path: 'deployment-prod/config.json', text: '{"port": }\n' }, { ...ctx, strictCritical: false });
+  assert.match(critNonStrict, /^syntax: L1:/m);
+  assert.match(critNonStrict, /wse undo /);
+  await restorePreimage(ctx.stateDir, join(ctx.rootDir, 'deployment-prod/config.json'));
+  assert.equal(await readFile(join(ctx.rootDir, 'deployment-prod/config.json'), 'utf8'), '{"port": 8080}\n');
 });
 
 test('workspaceEdit handles at-anchors, line ranges, 3-level old match, syntax gate, and restorePreimage rollback', async t => {
@@ -89,16 +116,25 @@ test('workspaceEdit handles at-anchors, line ranges, 3-level old match, syntax g
   const eLineRange = await workspaceEdit({ path: 'app.mjs', startLine: 4, endLine: 4, new: '} // end calc', version: statVersion(curSt) }, ctx);
   assert.match(eLineRange.split('\n')[0], /^EDIT app\.mjs \(1 replacement, 5 lines\)$/);
 
-  // 3-level old match (multi-line indent shift) + preview=false + no gateway repair
+  // 3-level old match (multi-line indent shift) + preview=false + no gateway repair + preimage id (without '|')
   const eIndent = await workspaceEdit({ path: 'app.mjs', old: '// fast path\nreturn a + b;', new: '// fast path\nreturn (a + b) * 1;', preview: false }, ctx);
   assert.match(eIndent.split('\n')[0], /indent-adjusted/);
   assert.doesNotMatch(eIndent, /\|/); // preview=false omits anchor preview
+  assert.match(eIndent, /^preimage: id=([a-z0-9-]+) \(wse undo \1\)$/m);
   assert.match(await readFile(join(ctx.rootDir, 'app.mjs'), 'utf8'), /^  return \(a \+ b\) \* 1;$/m);
 
-  // Critical path edit warns with preimage backup id and wse undo
+  // Critical path edit warns with preimage backup id and wse undo, and rejects invalid syntax pre-replace
   await workspaceWrite({ path: 'providers/test/.env', text: 'KEY=val1\n' }, ctx);
   const eCrit = await workspaceEdit({ path: 'providers/test/.env', old: 'KEY=val1', new: 'KEY=val2' }, ctx);
   assert.match(eCrit, /CRITICAL PATH BACKUP.*id=([a-z0-9-]+).*wse undo \1/);
+
+  await workspaceWrite({ path: 'deployment/config.json', text: '{\n  "port": 9000\n}\n' }, ctx);
+  await assert.rejects(
+    workspaceEdit({ path: 'deployment/config.json', old: '"port": 9000', new: '"port": }' }, ctx),
+    /WORKSPACE_SYNTAX_ERROR: deployment\/config\.json \(L2:/,
+  );
+  assert.equal(await readFile(join(ctx.rootDir, 'deployment/config.json'), 'utf8'), '{\n  "port": 9000\n}\n');
+  assert.equal((await readdir(join(ctx.rootDir, 'deployment'))).some(n => n.startsWith('.wse-')), false);
 
   await assert.rejects(
     workspaceEdit({ path: 'app.mjs', edits: [{ oldString: 'a \\vert{} b', newString: 'x' }] }, ctx),
@@ -119,6 +155,18 @@ test('workspaceEdit handles at-anchors, line ranges, 3-level old match, syntax g
   const undone = await restorePreimage(ctx.stateDir, join(ctx.rootDir, 'app.mjs'));
   assert.equal(undone.action, 'restored');
   assert.equal(await readFile(join(ctx.rootDir, 'app.mjs'), 'utf8'), beforeBroken);
+});
+
+test('passed and skipped checks keep write and edit receipts compact', async t => {
+  const ctx = await makeCtx(t);
+  for (const path of ['data.json', 'notes.txt', 'deployment/config.json', 'deployment/.env']) {
+    const write = await workspaceWrite({ path, text: '1' }, ctx);
+    const edit = await workspaceEdit({ path, old: '1', new: '2', preview: false }, ctx);
+    for (const receipt of [write, edit]) {
+      assert.doesNotMatch(receipt, /syntax|skipped/i);
+      assert.equal(receipt.split('\n').length, 2);
+    }
+  }
 });
 
 test('integrity === resynced blocks workspaceWrite and workspaceEdit cleanly', async t => {

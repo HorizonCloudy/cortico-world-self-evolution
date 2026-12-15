@@ -25,11 +25,19 @@ const SYSTEMD_BASE_ENV = new Set([
   'NODE_OPTIONS', 'NVM_DIR', 'PNPM_HOME', 'WSE_STATE_DIR',
 ]);
 const isAllowedSystemdEnvKey = k => SYSTEMD_BASE_ENV.has(k) || k.startsWith('LC_') || k.startsWith('XDG_');
+const SENSITIVE_ENV_KEY_RE = /^(?:ANTHROPIC_|OPENAI_)|(?:^|_)(?:API_?KEY|TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|PRIVATE_KEY|ACCESS_KEY|SIGNING_KEY|ENCRYPTION_KEY|AUTH_KEY|MYSQL_PWD)(?:_|$)|(?:PASSWORD|PASSWD|PASSPHRASE)$/i;
+
+export const isSensitiveEnvKey = key => typeof key === 'string' && SENSITIVE_ENV_KEY_RE.test(key);
 
 export function buildChildEnv(baseEnv = process.env, extraEnv, stateDir) {
-  const merged = Object.fromEntries(
-    Object.entries({ ...baseEnv, ...(extraEnv ?? {}) }).filter(([, v]) => v !== undefined),
-  );
+  const merged = {};
+  for (const [k, v] of Object.entries(baseEnv ?? {})) {
+    if (v !== undefined && !isSensitiveEnvKey(k)) merged[k] = v;
+  }
+  for (const [k, v] of Object.entries(extraEnv ?? {})) {
+    if (v === undefined) delete merged[k];
+    else merged[k] = v;
+  }
   const curPath = typeof merged.PATH === 'string' ? merged.PATH : '';
   const parts = curPath ? curPath.split(delimiter) : [];
   if (!parts.includes(PACKAGE_BIN_DIR)) {

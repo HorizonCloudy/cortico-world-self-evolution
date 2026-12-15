@@ -1,10 +1,71 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkSyntax } from '../../src/io/verify.mjs';
+import { checkSyntax, checkSyntaxDetailed, precheckSyntax, precheckSyntaxDetailed } from '../../src/io/verify.mjs';
+
+test('detailed checks and prechecks distinguish a pass, skipped input and a compact diagnostic', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'wse-detail-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'sample.json');
+  for (const check of [checkSyntaxDetailed, precheckSyntaxDetailed]) {
+    assert.deepEqual(await check(path, '{}'), { status: 'ok', checker: 'json' });
+    assert.deepEqual(await check(join(root, 'notes.md'), '['), {
+      status: 'skipped', checker: null, reason: 'unsupported-extension',
+    });
+    assert.equal((await check(path, ' '.repeat(2 * 1024 * 1024 + 1))).reason, 'too-large');
+    assert.equal((await check(path, '{}', AbortSignal.abort())).reason, 'aborted');
+    const result = await check(path, '{"k": }');
+    assert.equal(result.status, 'error');
+    assert.equal(result.checker, 'json');
+    assert.match(result.diagnostic, /^L1:7 /);
+    assert.equal(result.diagnostic, await checkSyntax(path, '{"k": }'));
+  }
+  assert.deepEqual(await readdir(root), []);
+  assert.equal((await checkSyntaxDetailed(path)).reason, 'unreadable');
+});
+
+test('external checkers report actual execution, missing binaries, timeout and syntax errors', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'wse-bins-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const path = join(root, 'sample.mjs');
+  await writeFile(path, 'export default 1');
+  assert.deepEqual(await checkSyntaxDetailed(path), { status: 'ok', checker: 'node' });
+  const opts = { bins: { node: join(root, 'missing') } };
+  for (const check of [checkSyntaxDetailed, precheckSyntaxDetailed]) {
+    assert.deepEqual(await check(path, 'export default 1', undefined, opts), {
+      status: 'skipped', checker: 'node', reason: 'checker-unavailable',
+    });
+  }
+  assert.equal(await precheckSyntax(path, 'export default 1', undefined, opts), null);
+  assert.equal((await checkSyntaxDetailed(path, undefined, undefined, { timeoutMs: 1 })).reason, 'timeout');
+  const bad = await precheckSyntaxDetailed(path, 'export default ;');
+  assert.equal(bad.status, 'error');
+  assert.match(bad.diagnostic, /^L1:/);
+  assert.doesNotMatch(bad.diagnostic, /\.wse-check-/);
+  assert.deepEqual(await readdir(root), ['sample.mjs']);
+});
+
+test('missing optional Python modules skip validation without reporting a pass', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'wse-python-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const prev = process.env.PYTHONPATH;
+  t.after(() => {
+    if (prev === undefined) delete process.env.PYTHONPATH;
+    else process.env.PYTHONPATH = prev;
+  });
+  process.env.PYTHONPATH = root;
+  for (const [mod, ext] of [['yaml', 'yaml'], ['tomllib', 'toml']]) {
+    await writeFile(join(root, mod + '.py'), 'raise ImportError("unavailable")');
+    const path = join(root, 'config.' + ext);
+    assert.deepEqual(await precheckSyntaxDetailed(path, '['), {
+      status: 'skipped', checker: 'python3', reason: 'checker-unavailable',
+    });
+    assert.equal(await precheckSyntax(path, '['), null);
+  }
+});
 
 test('checkSyntax covers 6 extensions, P2 regressions, 2MiB cap, ENOENT/timeout/abort, and 4-slot semaphore', async t => {
   const root = await mkdtemp(join(tmpdir(), 'wse-verify-'));
@@ -135,4 +196,30 @@ test('checkSyntax accepts multi-document YAML (---) via safe_load_all and report
   const err = await checkSyntax(badPath, badMulti);
   assert.equal(typeof err, 'string');
   assert.match(err, /^L\d+:\d+\s+/);
+});
+
+test('precheckSyntax checks same-dir same-suffix temp files, sanitizes filenames, and leaves zero temp residue', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'wse-precheck-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'cjs-dir'), { recursive: true });
+  await writeFile(join(root, 'cjs-dir', 'package.json'), '{"type":"commonjs"}\n', 'utf8');
+
+  // Valid JSON & CJS .js pass without leaving temp files
+  assert.equal(await precheckSyntax(join(root, 'config.json'), '{"ok":true}\n'), null);
+  assert.equal(await precheckSyntax(join(root, 'cjs-dir', 'mod.js'), 'if (process.env.SKIP) return;\n'), null);
+  assert.equal((await readdir(root)).some(n => n.startsWith('.wse-check-')), false);
+  assert.equal((await readdir(join(root, 'cjs-dir'))).some(n => n.startsWith('.wse-check-')), false);
+
+  // Invalid JSON and YAML report precise line errors and clean up newly created empty parent dirs
+  const nestedBad = join(root, 'new-dir', 'sub', 'config.json');
+  const jsonErr = await precheckSyntax(nestedBad, '{\n  "a": }\n');
+  assert.match(jsonErr ?? '', /^L2:8 /);
+  assert.equal(existsSync(join(root, 'new-dir')), false);
+
+  const yamlErr = await precheckSyntax(join(root, 'bad.yaml'), 'items: [1, 2\nnext: 3\n');
+  assert.match(yamlErr ?? '', /^L\d+:\d+\s+/);
+  assert.equal((await readdir(root)).some(n => n.startsWith('.wse-check-')), false);
+
+  // Unsupported extensions (.env, .service) skip precheck cleanly
+  assert.equal(await precheckSyntax(join(root, '.env'), 'KEY=VAL\n'), null);
 });

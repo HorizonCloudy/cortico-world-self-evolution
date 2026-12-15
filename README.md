@@ -1,98 +1,41 @@
-# Cortico Self Evolution · Step 1 Release Bundle
+# Cortico Self Evolution · Step 1 + Step 2
 
-> 完整自进化工作区三件套（`cortico-world-self-evolution` + `cortico-world-peer-stream` + Cortico Core 运行时补丁 + `evo`/`kit`/`dispatch` 工具链与实盘工程经验）——由 `@rtmhjx` 整理开源。
+先用六个工作区工具读文件、改代码和运行命令。需要并行执行时，把任务交给独立副事件流。需要临时工具时，用一个常驻入口 `world_operator` 挂载 World，在回执里取得对应的操作示例和经验卡。
 
-[![Node >=24](https://img.shields.io/badge/node-%3E%3D24-brightgreen.svg)]() [![Python >=3.10](https://img.shields.io/badge/python-%3E%3D3.10-blue.svg)]() [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)]()
+运行环境为 Linux、Node.js ≥ 24 和 Cortico World API 6。仓库中的 Python 工具需要 Python ≥ 3.10。三个 npm 包均采用 MIT 许可，无第三方运行时依赖。
 
-> **版本分流说明 / Edition Split**：本仓库自 **v3.0.0** 起切换为「以顺手为第一原则」的新一代自进化工作区三件套（Step 1）；原 v2.x 沙箱安全优先版（含 Podman/Docker/bwrap/WSL2 OS 沙箱支线与人工 Apply Gate）已独立迁移至 [`rtmhjx/cortico-world-super-agent`](https://github.com/rtmhjx/cortico-world-super-agent)（npm: [`cortico-world-super-agent@3.0.0`](https://www.npmjs.com/package/cortico-world-super-agent)）。
+| 步骤 | 组件 | 安装位置与用途 |
+|---|---|---|
+| Step 1 必装 | [`cortico-world-self-evolution@3.0.2`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令和工作区图标。 |
+| Step 1 可选 | [`cortico-world-peer-stream@0.2.6`](./packages/cortico-world-peer-stream/) | 副实例。接收派单、纠偏和取消指令，经 `peer_report` 回报。 |
+| Step 2 可选 | [`cortico-world-dynamic-operator@0.1.0`](./packages/cortico-world-dynamic-operator/) | 需要动态工具的实例。提供一个入口和 [6 张内置经验卡](./packages/cortico-world-dynamic-operator/experience-cards/)。 |
+| Step 2 可选 | [`experience-distiller`](./toolkit/experience-distiller/) | 仓库内的离线脚本。从本地调用统计生成脱敏报告。使用内置卡无需运行它。 |
 
-> **安装边界（必装 vs 可选）**：
-> - **单脑起步（必装仅 1 个 World）**：只装 npm 包 `cortico-world-self-evolution@3.0.1` 即可在原版 Cortico 上直接运行全部 6 个工作区工具与 `wse` 回滚 CLI。
-> - **双脑/多事件流（按需加装第 2 个 World）**：需要独立副脑并行执行任务时，再在副脑实例加装 `cortico-world-peer-stream@0.2.5`（配合 `toolkit/` 的 `dispatch`）。
-> - **Cortico Core 补丁（可选，推荐）**：`runtime-patches/` 对 Cortico Core 做了 2 份轻量增量补丁（纯文本首行锚折叠、按工具 `maxResultChars`、传输 `integrity` 透传、300s 截断提示）及 `reload-prefix` 设计文档；不打补丁也能跑，打上后长文件与高并发体验完整。
+## 安装前先确认权限
 
----
+工作区能以宿主账户的完整权限读写真实文件并执行命令。请使用专用低权限账户或隔离环境。工作目录只指定起点。子进程继承宿主权限，只加载可信 World。`wse undo` 可恢复有前像记录的文件，Shell 命令、网络请求等外部操作需要单独处理。
 
-## ⚠️ P0 安全边界警告 / Unbounded Host Access Warning
+`cortico-world-self-evolution` 包本身零外部运行时依赖、无内置遥测、无主动外连。通过 `workspace_run` 执行的 shell 命令与当前宿主账户具有相同的网络访问权限。
 
-`cortico-world-self-evolution` 以 **Cortico 宿主操作系统账户的完整权限** 运行（`cortico.tags: ["apps", "unsafe"]`）：
-- **无路径沙箱与命令白名单**：模型通过 `workspace_read` / `workspace_edit` / `workspace_write` / `workspace_run` / `workspace_job` 可读写宿主机文件、修改配置、管理用户级 `systemd` 瞬态单元并执行任意 Shell / Python / Node 代码。
-- **已有护栏（可减轻误操作，但不构成安全隔离边界）**：
-  - `preimage` + `wse` CLI：所有写/改自动备份前像与 `journal.jsonl`，支持原子回滚（`wse undo`）。
-  - 单点密钥脱敏（`redact.mjs`）：启动时采集 `.env` 密钥并在工具回执与后台通知出口单点替换为 `[redacted]`。
-  - `allowSelfPatch: false`（`peer-stream/deploy/`）：剥离副事件流的自我规则修改权限，防止探索型子流误改主脑核心身份/宪法文件。
-- **生产部署最低要求**：
-  1. 在专用低权限系统账号或隔离容器/虚拟机中运行 Cortico，**切勿以 `root` 运行**。
-  2. `cortico-world-peer-stream` 仅允许绑定回环地址（`127.0.0.1` / `::1` / `localhost`），严禁将控制面或回环桥暴露至公网/局域网。
-  3. 鉴权 Token 文件与状态文件保持 `0600` 权限，切勿将真实 `.env` 或 Token 提交至版本库。
+`cortico-world-self-evolution` has no external runtime dependencies, includes no built-in telemetry, and initiates no outbound connections. Shell commands run through `workspace_run` have the same network access as the current host account.
 
----
+## Step 1 · 启用工作区
 
-## Architecture Overview
-
-```text
-                       +----------------------------------------+
-                       |         Main Brain (Cortico)           |
-                       |  + Core Patches (01/02 + reload-prefix)|
-                       +---+-----------------+----------------+--+
-                           |                 |                |
-          workspace_* tools|                 | dispatch CLI   | evo stats / signals
-        (N:hh| anchors,    |                 | (preflight +   | (read-only JSONL +
-         preimage, jobs)   |                 |  episodes log) |  ledger.jsonl)
-                           v                 v                v
-            +--------------+------+   +------+----------------+------+
-            | cortico-world-      |   |  toolkit/ (evo / kit /       |
-            | self-evolution      |   |  dispatch)                   |
-            | - read/edit/write/  |   |  - append-only ledger.jsonl  |
-            |   search/run/job    |   |  - SHA-256 0600 stats cache  |
-            | - wse undo CLI      |   |  - deterministic skill kit   |
-            +---------------------+   +--------------+---------------+
-                                                     | HTTP loopback (127.0.0.1)
-                                                     | dispatch / steer / cancel
-                                                     v
-                                      +--------------+---------------+
-                                      | cortico-world-peer-stream    |
-                                      | (Independent Worker Stream)  |
-                                      | - peer_report callback       |
-                                      | - epoch / hop circuit breaker|
-                                      | - allowSelfPatch=false gate  |
-                                      +------------------------------+
-```
-
----
-
-## Directory Index
-
-| Path | Description |
-|---|---|
-| [`packages/cortico-world-self-evolution/`](./packages/cortico-world-self-evolution/) | 核心自我进化工作区 World（API 6，30 个顶层 Schema 参数，零外部依赖）：`N:hh|` 行哈希锚点编辑、`#symbol` 精确切片、>400B 长行哈希保真裁剪、15% 截断余量、`bash/python/node` 持久化有状态会话、基于 `systemd-run --user` 的跨重载后台作业与 `until` 唤醒、13 种扩展名写后语法闸、前像 `preimage` 备份与 `wse` 回滚 CLI。 |
-| [`packages/cortico-world-peer-stream/`](./packages/cortico-world-peer-stream/) | 同框架独立副事件流回环桥（API 6，零外部依赖）：通过 `127.0.0.1` 接收主脑 `dispatch` / `steer` / `cancel`，暴露 `peer_report` 唯一结构化回调；内置单调 `epoch` 防串台、`maxHops` 熔断、`awaitingAsync` 防误报、`FLU-01` 未结单纯文本自动推一把、`peer-cli` 多节点管理，以及 `deploy/` 副流人格隔离模板（`allowSelfPatch: false` + 24/30 回合上限）。 |
-| [`runtime-patches/`](./runtime-patches/) | Cortico Core 运行时底座补丁与设计说明：`01-host-synergy.patch`（纯文本首行锚折叠、`maxResultChars` 按工具阈值、`ToolCallContext.integrity` 传输完整性透传）、`02-incomplete-truncation-hint.patch`（`FLU-03` 上游切断明示提醒）、`03-dynamic-reload-prefix-design.md`（`POST /api/session/reload-prefix` 安全边界热重载设计）及总说明 `PATCHES.md`。 |
-| [`toolkit/`](./toolkit/) | 通用脱敏版工程工具链：`evo`（只追加进化账本 `ledger.jsonl` + 多事件流只读遥测统计 `stats` + 6 类受保护边界只读健康信号 `signals`）、`kit`（确定性技能注册箱与 30 天真实调用率追踪）与 `dispatch`（先探活后派单 + LLM 熔断探针 + 多轮重试真实耗时 `episodes.jsonl` 账本）。 |
-| [`docs/FIELD-EXPERIENCE.md`](./docs/FIELD-EXPERIENCE.md) | 2 万+ 次真实调用与 24h 五门槛实盘审计沉淀的工程经验：传输保真 `50×2` A/B 实测对照（`raw-block-fenced` `50/50` vs `json` `0/50` wire-clean）、行哈希与 `preimage`、长任务防空轮询、`GATE-04` 教训，以及 Step 2「强模型经验抹平中弱/本地模型差距」方向。 |
-
----
-
-## Quick Start
-
-### 1. Self Evolution Workspace World (`cortico-world-self-evolution`)
+在主实例的 Cortico 扩展目录安装核心包。
 
 ```bash
-cd packages/cortico-world-self-evolution
-npm run prepack
-node scripts/sync-algos-check.mjs
-npm test
+npm install --save-exact cortico-world-self-evolution@3.0.2
 ```
 
-Mount in Cortico World config (`worlds.workspace`):
+将以下配置合并到实例配置中。先创建工作目录和独立状态目录，按实际位置调整路径。相对路径从进程工作目录解析。
 
 ```json
 {
   "worlds": {
     "workspace": {
       "enabled": true,
-      "root": "/path/to/your/workspace",
-      "stateDir": "/path/to/your/wse-state",
+      "root": "./workspace",
+      "stateDir": "./wse-state",
       "defaultWaitSec": 10,
       "useScope": true
     }
@@ -100,57 +43,62 @@ Mount in Cortico World config (`worlds.workspace`):
 }
 ```
 
-Rollback CLI (`wse`) is automatically placed on `PATH` inside `workspace_run` / sessions with `WSE_STATE_DIR` injected:
+重新加载实例后，先用 `workspace_read({"paths":["."]})` 列出文件，再用 `workspace_search` 定位内容。读取目标行后，将返回的 `N:hh|` 行锚点交给 `workspace_edit`。新建文件用 `workspace_write`。写入后会对 13 种扩展名执行语法检查。
+
+用 `workspace_run({"script":"node --version"})` 检查执行环境。`workspace_run` 和 `workspace_search` 默认等待 10 秒（10s），超时自动转后台。用 `workspace_job` 等待结果，或等完成通知。启用用户级 systemd 后，后台作业可跨重载继续运行。
+
+在 `workspace_run` 中运行 `wse changed --limit 10` 查看前像，使用 `wse diff <id>` 检查差异，确认后运行 `wse undo <id>` 恢复文件。
+
+### 可选的独立副事件流
+
+在副实例的扩展目录运行以下命令。
 
 ```bash
-wse changed --limit 10
-wse diff <preimage-id-or-path>
-wse undo <preimage-id-or-path>
+npm install --save-exact cortico-world-peer-stream@0.2.6
 ```
 
-### 2. Peer Event Stream Bridge (`cortico-world-peer-stream`)
+按 [副实例配置示例](./packages/cortico-world-peer-stream/deploy/config.worker.example.json) 设置回环监听、回调地址及两端密钥。只绑定回环地址，密钥文件权限设为 `0600`。需要读写文件的副实例也要安装工作区包。用 [工具链](./toolkit/README.md) 中的 `dispatch status all` 检查状态，再派单。部署模板包含 `allowSelfPatch: false` 权限设置。
+
+## Step 2 · 按需挂载 World
+
+在需要动态工具的实例扩展目录安装桥接包。
 
 ```bash
-cd packages/cortico-world-peer-stream
-npm test
+npm install --save-exact cortico-world-dynamic-operator@0.1.0
 ```
 
-See [`packages/cortico-world-peer-stream/deploy/`](./packages/cortico-world-peer-stream/deploy/) for:
-- `config.worker.example.json`: sanitized Cortico worker config
-- `cortico-peer-worker.service.example`: `systemd --user` service unit template
-- `worker-persona.mjs` & `allow-self-patch.patch`: enforce `allowSelfPatch: false` and `{ soft: 24, hard: 30 }` worker round caps
+在 `worlds` 下添加 `"world-operator": {"enabled": true}`，重新加载实例，调用 `world_operator({"action":"catalog"})`。初始目录为空。按 [桥接包示例](./packages/cortico-world-dynamic-operator/README.md) 注册已安装的 API 6 World 后，再查目录，选择 ID 并按 `mount → call → unmount` 操作。单次调用可用 `exec`。
 
-### 3. Cortico Core Runtime Patches (`runtime-patches/`)
+这套 **6 + 1** 配置保留六个核心工具和一个常驻算子入口。挂载期间 `system[0]` 与顶层 `tools[]` 保持不变。桥接提示词含目录索引，预算 ≤ 260 tok。匹配到的经验卡随挂载回执返回，单卡预算 ≤ 350 tok。子进程通过 JSON-RPC 2.0 通信，默认空闲 120 秒后回收。
 
-Apply `01-host-synergy.patch` and `02-incomplete-truncation-hint.patch` against your Cortico Core checkout (`0.2.19+`), and see [`runtime-patches/PATCHES.md`](./runtime-patches/PATCHES.md) for verification and rollback commands.
+### 数据与适用范围
 
-### 4. Telemetry & Delegation Toolkit (`toolkit/`)
+- [蒸馏报告](./docs/DISTILLATION-44K-REPORT.md) 和 [汇总数据](./docs/distillation_stats.json) 覆盖 148 份缓存日志、27,102 轮、44,581 次调用，其中 765 次失败。六张卡涵盖文件编辑、命令与作业、任务委派、状态更新、浏览器与网络、操作验证。
+- [架构 RFC](./docs/RFC-DYNAMIC-WORLD-OPERATOR.md) 模拟了 5 轮对话、2 次临时挂载。动态改动工具表时 Prefix KV Cache 命中率为 3.40%，固定入口时为 98.47%。实际命中率取决于服务端缓存策略。
+- 演示中的 25 个固定情节离线回放比较了无卡与按需给卡。规则命中率从 12.77%（6/47）升至 100%（47/47），硬断言通过率从 8.47%（5/59）升至 100%（59/59）。这两项衡量固定规则覆盖，模型任务成功率需另行评估。回放使用演示版卡片，当前六张卡的估算值见 [索引](./packages/cortico-world-dynamic-operator/experience-cards/index.json)。
+
+### 从自己的统计生成报告
+
+在仓库根目录运行。将示例输入替换为本地 `evo stats` 缓存，可选传入 `--episodes` 指定派单记录。把原始日志、缓存和报告保存在公开仓库之外。
 
 ```bash
-cd toolkit
-python3 -B -m unittest discover -s tests -v
-./bin/kit test
+node toolkit/experience-distiller/distill_experience.mjs --cache ../data/.toolcalls-cache.json --out ../distilled
 ```
 
-Configure `EVO_DATA_DIR`, `EVO_STREAMS_JSON`, and `DISPATCH_TARGETS_FILE` (copied from `toolkit/kit/dispatch-targets.example.json`) to track live runs:
+脚本输出 `distillation_stats.json` 和 `distillation_summary.md`。根据失败分布整理卡片，复核脱敏结果后再使用。
+
+## 源码验证与配套资料
+
+在干净的源码导出目录执行，报告写到目录外。验证脚本依次检查三包、工具链、[端到端流程](./tests/e2e-step2-equalization.test.mjs) 和全仓隐私。发布目录应排除 Git 元数据、依赖目录和临时文件。
 
 ```bash
-./toolkit/bin/dispatch status all
-./toolkit/bin/dispatch send --to worker-a --task task-001 --goal "..." --brief ./BRIEF.md --probe-llm
-./toolkit/bin/evo stats --stream all --hours 24
-./toolkit/bin/evo signals --hours 24
+node scripts/verify_all.mjs --report ../audit_report.json
+python3 -B scripts/privacy_audit.py
 ```
 
----
+- [Core 补丁与回滚](./runtime-patches/PATCHES.md) 涵盖长回执折叠、工具输出上限、传输完整性和截断提示。按需应用，三个 World 可直接在原版 Core 上运行。
+- [工程经验](./docs/FIELD-EXPERIENCE.md) 记录传输保真、行锚点编辑、后台作业与派单的实测结果。
+- [工具链](./toolkit/) 包含 `evo` 统计、`kit` 技能注册和 `dispatch` 派单。
+- 原 v2.x 沙箱分支已迁移至 [cortico-world-super-agent](https://github.com/rtmhjx/cortico-world-super-agent)。
 
-## English Summary
-
-This repository packages the complete **Cortico Self Evolution · Step 1** stack actually running in production—stripped of credentials, private paths, and internal service names—so users can reproduce the full architecture out of the box:
-1. **`cortico-world-self-evolution`**: Full-host World API 6 workspace tools (`workspace_read/edit/write/search/run/job`), `N:hh|` line-hash anchors, `#symbol` reading, `systemd-run --user` reload-surviving background jobs, persistent `bash`/`python`/`node` REPL sessions, 13-extension post-write syntax gate, and atomic `preimage` rollback (`wse` CLI).
-2. **`cortico-world-peer-stream`**: Loopback-only HTTP bridge (`127.0.0.1`) for delegating work to isolated worker streams with monotonic `epoch` anti-staleness, `maxHops` circuit breaking, `FLU-01` anti-stall nudges, `peer_report` callbacks, and `allowSelfPatch: false` safety gating.
-3. **`runtime-patches/`**: Unified patches for Cortico Core (plain-text receipt fold anchors, per-tool `maxResultChars`, `ToolCallContext.integrity` transport resync propagation, `FLU-03` incomplete truncation hints) and dynamic `/api/session/reload-prefix` design notes.
-4. **`toolkit/` & `docs/FIELD-EXPERIENCE.md`**: Dependency-free `evo` (append-only ledger + privacy-safe telemetry + 6 health signals), `kit` (executable skill registry), `dispatch` (preflight + LLM probe + multi-attempt episode accounting), and production lessons including `50×2` fenced raw-block fidelity A/B testing and the Step 2 roadmap.
-
----
-
-**Author / Maintainer**: `@rtmhjx` · Repository: <https://github.com/rtmhjx/cortico-world-self-evolution>
+[项目主页](https://github.com/rtmhjx/cortico-world-self-evolution) · [MIT License](./LICENSE)

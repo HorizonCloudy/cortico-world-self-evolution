@@ -1,0 +1,24 @@
+{
+  "worlds": [
+    {
+      "id": "web-search",
+      "label": "Web Search & Reader",
+      "summary": "Multi-source web and paper search with bounded excerpt pagination.",
+      "modulePath": "./worlds/web-search/src/world.mjs",
+      "experienceCardPath": "./experience-cards/web-search.md",
+      "toolNames": ["search_web", "read_page"],
+      "transport": "ipc",
+      "stopGraceMs": 1500
+    },
+    {
+      "id": "browser-session",
+      "label": "Isolated Browser Session",
+      "summary": "Headless/isolated browser navigation and DOM snapshot extraction.",
+      "modulePath": "./worlds/browser-session/src/world.mjs",
+      "experienceCardPath": "./experience-cards/browser-session.json",
+      "toolNames": ["session_status", "session_open", "session_extract"],
+      "transport": "ipc",
+      "stopGraceMs": 2000
+    }
+  ]
+}

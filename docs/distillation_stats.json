@@ -1,0 +1,831 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-13T16:24:03Z",
+  "sourceMetadata": {
+    "cachedFilesTotal": 148,
+    "includedFiles": 148,
+    "straddlingFiles": 0,
+    "minTimestampIso": "2026-11-12T10:44:27.431Z",
+    "maxTimestampIso": "2026-12-13T16:22:50.019Z",
+    "spanHours": 749.64,
+    "windowHours": null
+  },
+  "summary": {
+    "totalCalls": 44581,
+    "totalRounds": 27102,
+    "failedCalls": 765,
+    "overallFailureRatePct": 1.72,
+    "avgDurMs": 3245.2,
+    "p50DurMs": 324,
+    "p95DurMs": 14310,
+    "p99DurMs": 58140.8,
+    "totalReceiptChars": 152085345,
+    "avgReceiptCharsPerCall": 3411
+  },
+  "toolBreakdown": [
+    {
+      "tool": "workspace_run",
+      "calls": 18434,
+      "sharePct": 41.35,
+      "failedCalls": 173,
+      "failureRatePct": 0.94
+    },
+    {
+      "tool": "workspace_read",
+      "calls": 5017,
+      "sharePct": 11.25,
+      "failedCalls": 77,
+      "failureRatePct": 1.53
+    },
+    {
+      "tool": "end_turn",
+      "calls": 4785,
+      "sharePct": 10.73,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "channel_gateway_use",
+      "calls": 3025,
+      "sharePct": 6.79,
+      "failedCalls": 87,
+      "failureRatePct": 2.88
+    },
+    {
+      "tool": "workspace_job",
+      "calls": 2172,
+      "sharePct": 4.87,
+      "failedCalls": 1,
+      "failureRatePct": 0.05
+    },
+    {
+      "tool": "state_intentions",
+      "calls": 1766,
+      "sharePct": 3.96,
+      "failedCalls": 221,
+      "failureRatePct": 12.51
+    },
+    {
+      "tool": "workspace_write",
+      "calls": 1616,
+      "sharePct": 3.62,
+      "failedCalls": 13,
+      "failureRatePct": 0.8
+    },
+    {
+      "tool": "workspace_edit",
+      "calls": 1494,
+      "sharePct": 3.35,
+      "failedCalls": 96,
+      "failureRatePct": 6.43
+    },
+    {
+      "tool": "mem_ledger",
+      "calls": 1253,
+      "sharePct": 2.81,
+      "failedCalls": 18,
+      "failureRatePct": 1.44
+    },
+    {
+      "tool": "mem_search",
+      "calls": 1100,
+      "sharePct": 2.47,
+      "failedCalls": 2,
+      "failureRatePct": 0.18
+    },
+    {
+      "tool": "mem_read",
+      "calls": 946,
+      "sharePct": 2.12,
+      "failedCalls": 4,
+      "failureRatePct": 0.42
+    },
+    {
+      "tool": "mem_note",
+      "calls": 764,
+      "sharePct": 1.71,
+      "failedCalls": 9,
+      "failureRatePct": 1.18
+    },
+    {
+      "tool": "workspace_search",
+      "calls": 581,
+      "sharePct": 1.3,
+      "failedCalls": 6,
+      "failureRatePct": 1.03
+    },
+    {
+      "tool": "web_search",
+      "calls": 475,
+      "sharePct": 1.07,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "peer_report",
+      "calls": 245,
+      "sharePct": 0.55,
+      "failedCalls": 4,
+      "failureRatePct": 1.63
+    },
+    {
+      "tool": "social_feed_use",
+      "calls": 139,
+      "sharePct": 0.31,
+      "failedCalls": 11,
+      "failureRatePct": 7.91
+    },
+    {
+      "tool": "workspace_create",
+      "calls": 114,
+      "sharePct": 0.26,
+      "failedCalls": 3,
+      "failureRatePct": 2.63
+    },
+    {
+      "tool": "provider_allowance",
+      "calls": 85,
+      "sharePct": 0.19,
+      "failedCalls": 1,
+      "failureRatePct": 1.18
+    },
+    {
+      "tool": "self_memory_patch",
+      "calls": 82,
+      "sharePct": 0.18,
+      "failedCalls": 8,
+      "failureRatePct": 9.76
+    },
+    {
+      "tool": "reach_read",
+      "calls": 62,
+      "sharePct": 0.14,
+      "failedCalls": 3,
+      "failureRatePct": 4.84
+    },
+    {
+      "tool": "reach_search",
+      "calls": 61,
+      "sharePct": 0.14,
+      "failedCalls": 3,
+      "failureRatePct": 4.92
+    },
+    {
+      "tool": "mobile_channel_reply",
+      "calls": 58,
+      "sharePct": 0.13,
+      "failedCalls": 1,
+      "failureRatePct": 1.72
+    },
+    {
+      "tool": "console_send",
+      "calls": 56,
+      "sharePct": 0.13,
+      "failedCalls": 1,
+      "failureRatePct": 1.79
+    },
+    {
+      "tool": "mem_recall_unpromoted",
+      "calls": 40,
+      "sharePct": 0.09,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "mem_timeline",
+      "calls": 28,
+      "sharePct": 0.06,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "self_memory_read",
+      "calls": 20,
+      "sharePct": 0.04,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "world_perception_status",
+      "calls": 20,
+      "sharePct": 0.04,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "mem_bookmark",
+      "calls": 19,
+      "sharePct": 0.04,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "companion_avatar_say",
+      "calls": 16,
+      "sharePct": 0.04,
+      "failedCalls": 7,
+      "failureRatePct": 43.75
+    },
+    {
+      "tool": "schedule_wake",
+      "calls": 15,
+      "sharePct": 0.03,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "workagent_submit",
+      "calls": 15,
+      "sharePct": 0.03,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "reach_session",
+      "calls": 14,
+      "sharePct": 0.03,
+      "failedCalls": 3,
+      "failureRatePct": 21.43
+    },
+    {
+      "tool": "workspace_continue",
+      "calls": 11,
+      "sharePct": 0.02,
+      "failedCalls": 11,
+      "failureRatePct": 100
+    },
+    {
+      "tool": "companion_avatar_set",
+      "calls": 7,
+      "sharePct": 0.02,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "append_file",
+      "calls": 6,
+      "sharePct": 0.01,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "extension_inspect",
+      "calls": 5,
+      "sharePct": 0.01,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "delegate_readonly",
+      "calls": 4,
+      "sharePct": 0.01,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "companion_app_devices",
+      "calls": 3,
+      "sharePct": 0.01,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "read_file",
+      "calls": 3,
+      "sharePct": 0.01,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "codexbridge_health",
+      "calls": 2,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "extension",
+      "calls": 2,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "glob_files",
+      "calls": 2,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "mobile_channel_status",
+      "calls": 2,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "tool_catalog_search",
+      "calls": 2,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "world_perception_context",
+      "calls": 2,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "bash",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "codexbridge_submit",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "companion_app_status",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "companion_avatar_act",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 1,
+      "failureRatePct": 100
+    },
+    {
+      "tool": "companion_avatar_ask",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 1,
+      "failureRatePct": 100
+    },
+    {
+      "tool": "im_gateway_send",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "linux_status",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "mcp__turn__end_turn",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "read_screen_if_any",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "retriever:expand_skills",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "workagent_status",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "workspace_write_set_permission2_fictitious",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    },
+    {
+      "tool": "world_perception_page_text",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 0,
+      "failureRatePct": 0
+    }
+  ],
+  "topFailedTools": [
+    {
+      "tool": "state_intentions",
+      "calls": 1766,
+      "sharePct": 3.96,
+      "failedCalls": 221,
+      "failureRatePct": 12.51
+    },
+    {
+      "tool": "workspace_run",
+      "calls": 18434,
+      "sharePct": 41.35,
+      "failedCalls": 173,
+      "failureRatePct": 0.94
+    },
+    {
+      "tool": "workspace_edit",
+      "calls": 1494,
+      "sharePct": 3.35,
+      "failedCalls": 96,
+      "failureRatePct": 6.43
+    },
+    {
+      "tool": "channel_gateway_use",
+      "calls": 3025,
+      "sharePct": 6.79,
+      "failedCalls": 87,
+      "failureRatePct": 2.88
+    },
+    {
+      "tool": "workspace_read",
+      "calls": 5017,
+      "sharePct": 11.25,
+      "failedCalls": 77,
+      "failureRatePct": 1.53
+    },
+    {
+      "tool": "mem_ledger",
+      "calls": 1253,
+      "sharePct": 2.81,
+      "failedCalls": 18,
+      "failureRatePct": 1.44
+    },
+    {
+      "tool": "workspace_write",
+      "calls": 1616,
+      "sharePct": 3.62,
+      "failedCalls": 13,
+      "failureRatePct": 0.8
+    },
+    {
+      "tool": "workspace_continue",
+      "calls": 11,
+      "sharePct": 0.02,
+      "failedCalls": 11,
+      "failureRatePct": 100
+    },
+    {
+      "tool": "social_feed_use",
+      "calls": 139,
+      "sharePct": 0.31,
+      "failedCalls": 11,
+      "failureRatePct": 7.91
+    },
+    {
+      "tool": "mem_note",
+      "calls": 764,
+      "sharePct": 1.71,
+      "failedCalls": 9,
+      "failureRatePct": 1.18
+    },
+    {
+      "tool": "self_memory_patch",
+      "calls": 82,
+      "sharePct": 0.18,
+      "failedCalls": 8,
+      "failureRatePct": 9.76
+    },
+    {
+      "tool": "companion_avatar_say",
+      "calls": 16,
+      "sharePct": 0.04,
+      "failedCalls": 7,
+      "failureRatePct": 43.75
+    },
+    {
+      "tool": "workspace_search",
+      "calls": 581,
+      "sharePct": 1.3,
+      "failedCalls": 6,
+      "failureRatePct": 1.03
+    },
+    {
+      "tool": "peer_report",
+      "calls": 245,
+      "sharePct": 0.55,
+      "failedCalls": 4,
+      "failureRatePct": 1.63
+    },
+    {
+      "tool": "mem_read",
+      "calls": 946,
+      "sharePct": 2.12,
+      "failedCalls": 4,
+      "failureRatePct": 0.42
+    },
+    {
+      "tool": "reach_session",
+      "calls": 14,
+      "sharePct": 0.03,
+      "failedCalls": 3,
+      "failureRatePct": 21.43
+    },
+    {
+      "tool": "reach_search",
+      "calls": 61,
+      "sharePct": 0.14,
+      "failedCalls": 3,
+      "failureRatePct": 4.92
+    },
+    {
+      "tool": "reach_read",
+      "calls": 62,
+      "sharePct": 0.14,
+      "failedCalls": 3,
+      "failureRatePct": 4.84
+    },
+    {
+      "tool": "workspace_create",
+      "calls": 114,
+      "sharePct": 0.26,
+      "failedCalls": 3,
+      "failureRatePct": 2.63
+    },
+    {
+      "tool": "mem_search",
+      "calls": 1100,
+      "sharePct": 2.47,
+      "failedCalls": 2,
+      "failureRatePct": 0.18
+    },
+    {
+      "tool": "companion_avatar_act",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 1,
+      "failureRatePct": 100
+    },
+    {
+      "tool": "companion_avatar_ask",
+      "calls": 1,
+      "sharePct": 0,
+      "failedCalls": 1,
+      "failureRatePct": 100
+    },
+    {
+      "tool": "console_send",
+      "calls": 56,
+      "sharePct": 0.13,
+      "failedCalls": 1,
+      "failureRatePct": 1.79
+    },
+    {
+      "tool": "mobile_channel_reply",
+      "calls": 58,
+      "sharePct": 0.13,
+      "failedCalls": 1,
+      "failureRatePct": 1.72
+    },
+    {
+      "tool": "provider_allowance",
+      "calls": 85,
+      "sharePct": 0.19,
+      "failedCalls": 1,
+      "failureRatePct": 1.18
+    },
+    {
+      "tool": "workspace_job",
+      "calls": 2172,
+      "sharePct": 4.87,
+      "failedCalls": 1,
+      "failureRatePct": 0.05
+    }
+  ],
+  "highFailureRateTools": [
+    {
+      "tool": "workspace_continue",
+      "calls": 11,
+      "sharePct": 0.02,
+      "failedCalls": 11,
+      "failureRatePct": 100
+    },
+    {
+      "tool": "companion_avatar_say",
+      "calls": 16,
+      "sharePct": 0.04,
+      "failedCalls": 7,
+      "failureRatePct": 43.75
+    },
+    {
+      "tool": "reach_session",
+      "calls": 14,
+      "sharePct": 0.03,
+      "failedCalls": 3,
+      "failureRatePct": 21.43
+    },
+    {
+      "tool": "state_intentions",
+      "calls": 1766,
+      "sharePct": 3.96,
+      "failedCalls": 221,
+      "failureRatePct": 12.51
+    },
+    {
+      "tool": "self_memory_patch",
+      "calls": 82,
+      "sharePct": 0.18,
+      "failedCalls": 8,
+      "failureRatePct": 9.76
+    },
+    {
+      "tool": "social_feed_use",
+      "calls": 139,
+      "sharePct": 0.31,
+      "failedCalls": 11,
+      "failureRatePct": 7.91
+    },
+    {
+      "tool": "workspace_edit",
+      "calls": 1494,
+      "sharePct": 3.35,
+      "failedCalls": 96,
+      "failureRatePct": 6.43
+    },
+    {
+      "tool": "reach_search",
+      "calls": 61,
+      "sharePct": 0.14,
+      "failedCalls": 3,
+      "failureRatePct": 4.92
+    },
+    {
+      "tool": "reach_read",
+      "calls": 62,
+      "sharePct": 0.14,
+      "failedCalls": 3,
+      "failureRatePct": 4.84
+    },
+    {
+      "tool": "channel_gateway_use",
+      "calls": 3025,
+      "sharePct": 6.79,
+      "failedCalls": 87,
+      "failureRatePct": 2.88
+    },
+    {
+      "tool": "workspace_create",
+      "calls": 114,
+      "sharePct": 0.26,
+      "failedCalls": 3,
+      "failureRatePct": 2.63
+    },
+    {
+      "tool": "console_send",
+      "calls": 56,
+      "sharePct": 0.13,
+      "failedCalls": 1,
+      "failureRatePct": 1.79
+    },
+    {
+      "tool": "mobile_channel_reply",
+      "calls": 58,
+      "sharePct": 0.13,
+      "failedCalls": 1,
+      "failureRatePct": 1.72
+    },
+    {
+      "tool": "peer_report",
+      "calls": 245,
+      "sharePct": 0.55,
+      "failedCalls": 4,
+      "failureRatePct": 1.63
+    },
+    {
+      "tool": "workspace_read",
+      "calls": 5017,
+      "sharePct": 11.25,
+      "failedCalls": 77,
+      "failureRatePct": 1.53
+    }
+  ],
+  "fidelity": {
+    "syntaxGateHits": 8,
+    "suspiciousCalls": 349,
+    "suspiciousPct": 0.78,
+    "dollarGlueHits": 776,
+    "escapedPercentHits": 427,
+    "rewriteReworkEst": 90,
+    "reworkPct": 0.2
+  },
+  "waste": {
+    "emptyTail0bCount": 11,
+    "maxEmptyTailStreak": 2,
+    "duplicateCalls": 609,
+    "duplicatePct": 1.37
+  },
+  "backgroundJobs": {
+    "started": 107,
+    "autoWakeSignals": 130,
+    "waitCalls": 60,
+    "tailCalls": 20,
+    "emptyTailShareOfTailsPct": 55,
+    "tailToWaitRatio": 0.33
+  },
+  "kitUsage": {
+    "dispatch": 264,
+    "native-build-skill": 4,
+    "package-audit-skill": 4,
+    "overview": 1
+  },
+  "episodes": {
+    "rawEventsCount": 89,
+    "eventTypeCounts": {
+      "finish": 28,
+      "dispatch": 31,
+      "steer": 24,
+      "cancel": 6
+    },
+    "totalTasks": 32,
+    "byOutcome": {
+      "done": 27,
+      "cancelled": 2,
+      "running": 3
+    },
+    "byTarget": {
+      "worker-a": 23,
+      "primary+worker-a": 1,
+      "worker-b": 3,
+      "subagent-runner": 5
+    },
+    "totalAttempts": 36,
+    "cancelledAttempts": 6,
+    "failedAttempts": 0,
+    "retryTasks": 4,
+    "totalSteers": 24,
+    "avgSteers": 0.75,
+    "withKit": 7,
+    "medianWallSec": 1718.9,
+    "avgWallSec": 2438.4,
+    "totalWallSumSec": 99337.9,
+    "medianTotalWallSec": 2853,
+    "avgTotalWallSec": 3425.4,
+    "rootCauseBreakdown": {
+      "seeded_baseline": 5,
+      "upstream_502_504_disconnect": 4,
+      "retry_handoff_succeeded": 4,
+      "operator_stop_or_reassign": 1,
+      "hop_budget_exhausted": 1
+    }
+  },
+  "empiricalFindings": [
+    {
+      "id": "optimistic_lock_revision_conflicts",
+      "cardId": "intentions-and-state",
+      "metricAnchor": "state_intentions: 221/1766 failed (12.51%)",
+      "pattern": "Optimistic lock revision conflicts dominate state mutations when models guess or reuse stale revisions instead of re-listing first."
+    },
+    {
+      "id": "anchor_and_range_edit_drift",
+      "cardId": "workspace-edit",
+      "metricAnchor": "workspace_edit=96/1494 (6.43%), workspace_read=77/5017, workspace_write=13/1616, syntaxGate=8, rework=90",
+      "pattern": "Unanchored old-string guessing, missing read pagination versions, and full-file rewrites drive avoidable edit rework."
+    },
+    {
+      "id": "shell_wire_fidelity_and_tail_polling",
+      "cardId": "workspace-shell",
+      "metricAnchor": "workspace_run=173/18434, suspicious=349 ($glue=776, \\%=427), emptyTail0B=11, maxStreak=2, invalidTool=11",
+      "pattern": "Shell quoting/escaping drift, invalid JSON command arguments, hallucinated continue tools, and unbuffered tail polling cause avoidable retries."
+    },
+    {
+      "id": "delegation_preflight_and_handoff",
+      "cardId": "delegation-peer",
+      "metricAnchor": "episodes=32 tasks (89 events), attempts=36, retries=4, cancels=6, wallSum=99337.9s",
+      "pattern": "Blind delegation into 502/504 upstream streams and unbudgeted hop exhaustion sink multi-minute wall time unless gated by preflight probes and clean handoffs."
+    },
+    {
+      "id": "isolated_browser_and_network_fingerprinting",
+      "cardId": "browser-and-network",
+      "metricAnchor": "reach_* contract/search faults + ECONNREFUSED/502/504 transport errors",
+      "pattern": "Checking endpoint health/logs first and isolating browser profile/port prevent host interference and blind restarts."
+    },
+    {
+      "id": "ops_cold_backup_and_readback_verification",
+      "cardId": "ops-verification",
+      "metricAnchor": "duplicateCalls=609 (1.37%), totalReceiptChars=152085345",
+      "pattern": "Pre-change cold backups, bounded read-back verification, and strict boundary guards eliminate silent drift and repetitive checks."
+    }
+  ]
+}

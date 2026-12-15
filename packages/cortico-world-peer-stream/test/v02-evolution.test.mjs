@@ -616,13 +616,13 @@ describe('v0.2.0 evolution: structured dispatch fields, peer-cli.mjs enhancement
     assert.equal(waitDoneOut.status, 'done');
   });
 
-  it('keeps package.json 0.2.5, describe.json, ENV_PROMPT.md, and envPromptVars synchronized', async () => {
+  it('keeps package.json 0.2.6, describe.json, ENV_PROMPT.md, and envPromptVars synchronized', async () => {
     const pkgRoot = new URL('..', import.meta.url);
     const pkgJson = JSON.parse(readFileSync(new URL('./package.json', pkgRoot), 'utf8'));
     const describeJson = JSON.parse(readFileSync(new URL('./describe.json', pkgRoot), 'utf8'));
     const envPromptMd = readFileSync(new URL('./ENV_PROMPT.md', pkgRoot), 'utf8');
 
-    assert.equal(pkgJson.version, '0.2.5');
+    assert.equal(pkgJson.version, '0.2.6');
     assert.equal(pkgJson.dependencies, undefined);
     assert.deepEqual(describeJson.tools[0].parameters, worldDef.describe.tools[0].parameters);
     assert.equal(describeJson.prompts[0].content.trim(), envPromptMd.trim());

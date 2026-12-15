@@ -1,0 +1,75 @@
+{
+  "name": "cortico-world-dynamic-operator",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Zero-dependency Cortico World API 6 dynamic operator bridge and Experience Card injector for on-demand world mounting, subprocess isolation, and weak-model parity.",
+  "main": "./src/world.mjs",
+  "exports": {
+    ".": "./src/world.mjs",
+    "./manager": "./src/manager.mjs",
+    "./subprocess": "./src/subprocess-host.mjs",
+    "./experience-cards": "./src/experience-cards.mjs"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "os": [
+    "linux",
+    "darwin",
+    "win32"
+  ],
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "dynamic-operator",
+    "world-operator",
+    "experience-card",
+    "kv-cache"
+  ],
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "自我进化 · 经验包",
+    "describe": "describe.json",
+    "tags": [
+      "internal-state"
+    ],
+    "locales": {
+      "zh": {
+        "displayName": "自我进化 · 经验包",
+        "description": "零修改核心的按需 World 算子桥：将低频外部 World 收敛为单一 world_operator 工具，结合子进程沙箱与三段式 Experience Card 经验卡实现 KV Cache 保活与中弱模型平权。"
+      },
+      "en": {
+        "displayName": "Self Evolution · Experience Pack",
+        "description": "Zero-core-patch on-demand World bridge: collapses heavy optional Worlds into a single world_operator tool with subprocess isolation, KV Cache preservation, and 3-part Experience Cards for weak-model parity."
+      }
+    }
+  },
+  "files": [
+    "src",
+    "experience-cards",
+    "examples",
+    "scripts",
+    "ENV_PROMPT.md",
+    "describe.json",
+    "LICENSE",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "describe": "node scripts/gen-describe.mjs",
+    "describe:check": "node scripts/gen-describe.mjs --check",
+    "prepack": "npm run describe:check"
+  },
+  "license": "MIT",
+  "author": "rtmhjx (https://github.com/rtmhjx)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/rtmhjx/cortico-world-self-evolution.git",
+    "directory": "packages/cortico-world-dynamic-operator"
+  },
+  "homepage": "https://github.com/rtmhjx/cortico-world-self-evolution#readme",
+  "bugs": {
+    "url": "https://github.com/rtmhjx/cortico-world-self-evolution/issues"
+  }
+}
