@@ -446,10 +446,11 @@ export async function runProcess({
     }
     signal?.throwIfAborted();
     const hasStdin = stdin !== undefined && stdin !== null;
+    // Windows PowerShell 5.1 exits silently with empty output under DETACHED_PROCESS.
+    const detached = !windows || (Boolean(jobId) && !/^powershell(?:\.exe)?$/i.test(shellBin));
     child = spawn(shellBin, shellArgs, {
       cwd, env: spawnEnv, stdio: [hasStdin ? 'pipe' : 'ignore', logHandle.fd, logHandle.fd],
-      // A JobManager spawn can outlive its parent after the foreground wait.
-      detached: !windows || Boolean(jobId), windowsHide: true,
+      detached, windowsHide: true,
     });
     if (hasStdin && child.stdin) { child.stdin.on('error', () => {}); child.stdin.end(stdin); }
   } catch (err) {
