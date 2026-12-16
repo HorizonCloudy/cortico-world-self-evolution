@@ -100,12 +100,35 @@ test('ENV_PROMPT.md renders <=400c without SKILL.md instruction and parseConfig 
   // Cortico WorldContext shape with defaults() (empty string root/stateDir) must construct cleanly
   const defWorld = worldDef.create({ cfg: defaults(), botDir: envDir, dataDir: stateDir, repoRoot: rootDir });
   t.after(() => defWorld.stop());
-  assert.equal(defWorld.config.rootDir, rootDir);
+  assert.equal(defWorld.config.rootDir, join(stateDir, 'workspace'));
   assert.equal(defWorld.config.stateDir, join(stateDir, 'wse-state'));
 
   // Cortico WorldContext shape with disabled execute filters run/job specs
   const roCfg = parseConfig({ cfg: { root: rootDir, allowExecute: false }, botDir: envDir, dataDir: stateDir });
   assert.deepEqual(getWorkspaceSpecs(roCfg).map(s => s.name), ['workspace_read', 'workspace_edit', 'workspace_write', 'workspace_search']);
+});
+
+test('a read-only repo defaults to a usable data workspace and explicit roots still win', async t => {
+  const { rootDir: repoRoot, stateDir: dataDir, envDir: botDir } = makeEnv(t);
+  await mkdir(repoRoot, { mode: 0o555 });
+  await mkdir(dataDir);
+  await mkdir(botDir);
+  const ctx = { repoRoot, dataDir, botDir };
+  const world = createWorld({ ...ctx, cfg: { ...defaults(), useScope: false } });
+  t.after(() => world.stop());
+  await world.start();
+  const workspace = join(dataDir, 'workspace');
+  assert.equal(world.config.rootDir, workspace);
+  const result = await world.handlers.get('workspace_run')({ script: 'echo ready > probe' });
+  assert.match(result, /^RUN exit=0/);
+  assert.equal(await readFile(join(workspace, 'probe'), 'utf8'), 'ready\n');
+
+  assert.equal(parseConfig({ repoRoot, botDir }).rootDir, botDir);
+  assert.equal(parseConfig({ repoRoot }).rootDir, repoRoot);
+  assert.equal(parseConfig({ ...ctx, cfg: { root: repoRoot } }).rootDir, repoRoot);
+  const cfg = { root: repoRoot, rootDir: botDir };
+  assert.equal(parseConfig({ ...ctx, cfg }).rootDir, botDir);
+  assert.equal(parseConfig({ ...ctx, cfg, rootDir: dataDir }).rootDir, dataDir);
 });
 
 test('2.x detection reads only known own keys from both config layers and preserves 3.x toggles', async t => {

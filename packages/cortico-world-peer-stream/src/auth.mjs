@@ -1,5 +1,6 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 export const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost']);
 
@@ -88,6 +89,16 @@ export function readTokenFile(filePath, { requirePrivateMode = true } = {}) {
     );
   }
   return assertNonEmptyToken(readFileSync(filePath, 'utf8').trim(), `token file (${filePath})`);
+}
+
+export function loadOrCreateInboundToken(dir) {
+  const path = join(dir, 'peer-stream.token');
+  if (existsSync(path)) return readTokenFile(path);
+
+  mkdirSync(dir, { recursive: true });
+  const token = randomBytes(32).toString('hex');
+  writeFileSync(path, `${token}\n`, { flag: 'wx', mode: 0o600 });
+  return token;
 }
 
 export function redactSecrets(input, secrets = []) {

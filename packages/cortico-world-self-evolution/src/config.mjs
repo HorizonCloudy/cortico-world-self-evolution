@@ -40,7 +40,7 @@ export function parseConfig(input = {}) {
   const nonEmpty = v => (typeof v === 'string' && !v.trim() ? undefined : v);
 
   const rawRoot = nonEmpty(ctx.rootDir) ?? nonEmpty(cfg.rootDir) ?? nonEmpty(cfg.root)
-    ?? (ctx.repoRoot || (ctx.dataDir ? join(ctx.dataDir, 'workspace') : '') || ctx.botDir || process.cwd());
+    ?? ((ctx.dataDir ? join(ctx.dataDir, 'workspace') : '') || ctx.botDir || ctx.repoRoot || process.cwd());
   const rootDir = resolvePath(process.cwd(), rawRoot);
   const rawState = nonEmpty(ctx.stateDir) ?? nonEmpty(cfg.stateDir) ?? nonEmpty(cfg.jobsDir)
     ?? (ctx.dataDir ? join(ctx.dataDir, 'wse-state')

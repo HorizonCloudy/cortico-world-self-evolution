@@ -194,6 +194,9 @@ export function createWorld(ctx = {}, deps = {}) {
       };
     },
     async start(host) {
+      if (config.dataDir && config.rootDir === join(config.dataDir, 'workspace')) {
+        await mkdir(config.rootDir, { recursive: true });
+      }
       hostRef = host ?? null;
       if (shutdown.signal.aborted) shutdown = new AbortController();
       if (config.permissions.has('execute')) { ensureJobs(); ensureSessions(); }

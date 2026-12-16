@@ -7,6 +7,7 @@ import {
   assertLoopbackUrl,
   assertNonEmptyToken,
   extractBearerToken,
+  loadOrCreateInboundToken,
   readTokenFile,
   redactSecrets,
   timingSafeTokenEqual,
@@ -164,7 +165,7 @@ export function defaults() {
   };
 }
 
-function resolveToken(ctx, { directKey, secretKey, fileKey, defaultSecretName }) {
+function resolveToken(ctx, { directKey, secretKey, fileKey, defaultSecretName, env }) {
   const cfg = ctx?.cfg ?? {};
   const direct = typeof cfg[directKey] === 'string' ? cfg[directKey].trim() : '';
   if (direct) return direct;
@@ -175,6 +176,8 @@ function resolveToken(ctx, { directKey, secretKey, fileKey, defaultSecretName })
     const fromSecret = String(ctx.secret(secretName) ?? '').trim();
     if (fromSecret) return fromSecret;
   }
+  const fromEnv = env?.[secretName]?.trim();
+  if (fromEnv) return fromEnv;
   const filePath = typeof cfg[fileKey] === 'string' ? cfg[fileKey].trim() : '';
   if (filePath) return readTokenFile(filePath, { requirePrivateMode: true });
   return '';
@@ -196,15 +199,17 @@ function resolveSettings(ctx) {
   if (!Number.isSafeInteger(idleStallNotifyMs) || idleStallNotifyMs < 0 || idleStallNotifyMs > 600000) {
     throw protocolError('INVALID_IDLE_STALL_NOTIFY_MS', 400, 'idleStallNotifyMs must be in 0..600000');
   }
-  const inboundToken = assertNonEmptyToken(
-    resolveToken(ctx, {
-      directKey: 'token',
-      secretKey: 'tokenSecret',
-      fileKey: 'tokenFile',
-      defaultSecretName: 'PEER_STREAM_TOKEN',
-    }),
-    'peer-stream inbound token',
-  );
+  const inboundToken = resolveToken(ctx, {
+    directKey: 'token',
+    secretKey: 'tokenSecret',
+    fileKey: 'tokenFile',
+    defaultSecretName: 'PEER_STREAM_TOKEN',
+    env: process.env,
+  });
+  const customSecret = cfg.tokenSecret && cfg.tokenSecret !== 'PEER_STREAM_TOKEN';
+  if (inboundToken || cfg.token !== undefined || customSecret || cfg.tokenFile) {
+    assertNonEmptyToken(inboundToken, 'peer-stream inbound token');
+  }
   const callbackToken = resolveToken(ctx, {
     directKey: 'callbackToken',
     secretKey: 'callbackTokenSecret',
@@ -1108,6 +1113,9 @@ export class PeerStreamWorld {
       if (this.server && this.host === host) return;
       await this.closeServer();
       const settings = resolveSettings(this.ctx);
+      settings.inboundToken ||= loadOrCreateInboundToken(
+        this.ctx?.dataDir || this.ctx?.stateDir || this.ctx?.botDir || process.cwd(),
+      );
       const store = new PeerTaskStore(settings.stateFile);
       const server = createServer((req, res) => {
         void this.handleHttpRequest(req, res);

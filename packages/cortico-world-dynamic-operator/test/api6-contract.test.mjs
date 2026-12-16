@@ -25,7 +25,7 @@ test('package.json & describe.json satisfy Cortico World API 6 manifest and live
   const describe = JSON.parse(readFileSync(resolve(PKG_DIR, 'describe.json'), 'utf8'));
 
   assert.equal(pkg.name, 'cortico-world-dynamic-operator');
-  assert.equal(pkg.version, '0.1.0');
+  assert.equal(pkg.version, '0.1.1');
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.cortico.kind, 'world');
   assert.equal(pkg.cortico.api, 6);
@@ -81,6 +81,30 @@ test('package.json & describe.json satisfy Cortico World API 6 manifest and live
       const prop = key.slice(`worlds.${ID}.`.length);
       assert.notEqual(defaultObj[prop], undefined, `Missing default for config key ${prop}`);
     }
+  }
+});
+
+test('empty registry reports a ready bridge and lists the six bundled guides separately', async t => {
+  const world = createWorld(null, { enabled: true });
+  t.after(() => world.stop());
+  await world.start();
+  const [op] = world.tools();
+  const result = JSON.parse(await op.handler({ action: 'catalog' }));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.catalog, []);
+  assert.match(result.hint, /ready.*no worlds registered.*registryPath/i);
+
+  const dir = resolve(PKG_DIR, 'experience-cards');
+  const index = JSON.parse(readFileSync(resolve(dir, 'index.json'), 'utf8'));
+  assert.equal(result.bundledExperienceCards.length, 6);
+  const prompt = world.environmentPrompt();
+  assert.ok(estimateTokens(prompt) <= MAX_ENV_PROMPT_TOKENS);
+  for (const { id, title, file } of index.cards) {
+    const card = result.bundledExperienceCards.find(item => item.id === id);
+    assert.equal(card.title, title);
+    assert.ok(card.summary);
+    assert.equal(card.path, resolve(dir, file));
+    assert.ok(prompt.includes(id));
   }
 });
 

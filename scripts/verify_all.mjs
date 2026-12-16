@@ -32,15 +32,15 @@ function tailLines(text, maxLines = 12) {
 const REPO = 'https://github.com/rtmhjx/cortico-world-self-evolution';
 const PACKAGES = [
   {
-    id: 'self_evolution', version: '3.0.2', tests: 98, prepack: true,
+    id: 'self_evolution', version: '3.0.3', tests: 99, prepack: true,
     bin: { wse: 'bin/wse.mjs' }, extras: ['assets', 'bin', 'skills'],
   },
   {
-    id: 'peer_stream', version: '0.2.6', tests: 36,
+    id: 'peer_stream', version: '0.2.7', tests: 39,
     bin: { 'peer-cli': 'src/peer-cli.mjs' }, extras: ['deploy'],
   },
   {
-    id: 'dynamic_operator', version: '0.1.0', tests: 15, prepack: true,
+    id: 'dynamic_operator', version: '0.1.1', tests: 16, prepack: true,
     extras: ['experience-cards', 'examples', 'scripts'],
   },
 ];

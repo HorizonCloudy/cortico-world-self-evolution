@@ -1,4 +1,4 @@
-# 自我进化 · 经验包（cortico-world-dynamic-operator v0.1.0）
+# 自我进化 · 经验包（cortico-world-dynamic-operator v0.1.1）
 
 Step 2 的可选算子桥。Cortico 只需常驻一个 `world_operator` 工具。需要外部 World 时，桥接包启动子进程，把用法、子工具签名和对应经验卡放进挂载回执。使用结束后可主动卸载，默认空闲 120 秒后自动回收。
 
@@ -8,13 +8,13 @@ Step 2 的可选算子桥。Cortico 只需常驻一个 `world_operator` 工具�
 
 ```bash
 # Step 1 主实例必装，提供六个工作区工具和 wse
-npm install --save-exact cortico-world-self-evolution@3.0.2
+npm install --save-exact cortico-world-self-evolution@3.0.3
 
 # Step 1 可选，仅在需要独立副事件流的副实例安装
-npm install --save-exact cortico-world-peer-stream@0.2.6
+npm install --save-exact cortico-world-peer-stream@0.2.7
 
 # Step 2 可选，在需要按需挂载的实例安装
-npm install --save-exact cortico-world-dynamic-operator@0.1.0
+npm install --save-exact cortico-world-dynamic-operator@0.1.1
 ```
 
 ## 本地试用

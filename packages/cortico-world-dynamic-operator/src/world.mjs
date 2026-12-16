@@ -260,6 +260,8 @@ function buildWorldUiConfigGroups(zh) {
 }
 
 export class DynamicOperatorWorld {
+  #bundledExperienceCards = [];
+
   constructor(ctx = {}, options = {}) {
     this.id = ctx?.id || ID;
     this.ctx = ctx;
@@ -313,6 +315,12 @@ export class DynamicOperatorWorld {
     if (existsSync(BUNDLED_EXPERIENCE_CARDS_DIR)) {
       const bundledCards = loadExperienceCardsFromDir(BUNDLED_EXPERIENCE_CARDS_DIR);
       manager.setExperienceCards(bundledCards);
+      this.#bundledExperienceCards = Array.from(bundledCards, ([id, card]) => ({
+        id,
+        title: card.title,
+        summary: card.whenToUse,
+        path: resolve(BUNDLED_EXPERIENCE_CARDS_DIR, `${id}.md`),
+      }));
     }
 
     if (settings.experienceCardsDir) {
@@ -380,7 +388,9 @@ export class DynamicOperatorWorld {
   envPromptVars() {
     const catalog = this.manager.listCatalog();
     if (catalog.length === 0) {
-      return { 'operator.catalog': '(未注册动态算子)' };
+      const ids = this.#bundledExperienceCards.map(card => card.id).join(', ');
+      const guides = ids ? `用 catalog 查看内置经验卡（仅供参考） ${ids}` : '';
+      return { 'operator.catalog': `桥已就绪，尚未注册 World。${guides}` };
     }
     const maxBudget = this.settings.maxCatalogTokens;
     const parts = [];
@@ -412,7 +422,7 @@ export class DynamicOperatorWorld {
   }
 
   tools() {
-    return [this.manager.createOperatorBridgeTool(TOOL_SPECS[0])];
+    return [this.manager.createOperatorBridgeTool(TOOL_SPECS[0], this.#bundledExperienceCards)];
   }
 
   webUi(language = 'zh') {

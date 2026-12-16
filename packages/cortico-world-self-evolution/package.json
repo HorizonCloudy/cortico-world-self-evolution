@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "3.0.2",
+  "version": "3.0.3",
   "license": "MIT",
   "type": "module",
   "description": "Ergonomics-first Self Evolution workspace World for Cortico (workspace_read/edit/write/search/run/job, 10s soft-timeout auto-background, persistent REPL sessions, preimage rollback CLI)",

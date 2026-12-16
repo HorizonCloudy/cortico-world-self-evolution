@@ -1,6 +1,6 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -59,7 +59,7 @@ describe('auth & loopback boundaries', () => {
     assert.equal(redactSecrets('error using tok-xyz in http', ['tok-xyz']), 'error using [REDACTED] in http');
   });
 
-  it('rejects non-loopback bind hosts and empty tokens (fail-closed)', async () => {
+  it('rejects non-loopback bind hosts and URLs', async () => {
     for (const badHost of ['0.0.0.0', '::', '203.0.113.3', '198.51.100.5', 'example.com', '']) {
       assert.throws(() => assertLoopbackHost(badHost), { code: 'NON_LOOPBACK_HOST_FORBIDDEN' });
       const dir = makeTempDir();
@@ -75,15 +75,74 @@ describe('auth & loopback boundaries', () => {
     assert.throws(() => assertLoopbackUrl('http://203.0.113.10:7801/v1/messages'), {
       code: 'NON_LOOPBACK_URL_FORBIDDEN',
     });
+  });
 
-    const dir = makeTempDir();
-    const noTokenWorld = worldDef.create({
-      cfg: { ...worldDef.defaults(), enabled: true, host: '127.0.0.1', port: 0 },
-      dataDir: dir,
-      botDir: dir,
-      secret: () => '',
+  it('rejects invalid explicit credentials without generating a replacement', async t => {
+    t.mock.property(process, 'env', {});
+    const dataDir = makeTempDir();
+    const tokenFile = join(dataDir, 'empty.token');
+    writeFileSync(tokenFile, '', { mode: 0o600 });
+    for (const [config, code] of [
+      [{ token: '' }, 'TOKEN_REQUIRED'],
+      [{ token: 'two words' }, 'INVALID_TOKEN_FORMAT'],
+      [{ tokenSecret: 'MISSING_TOKEN' }, 'TOKEN_REQUIRED'],
+      [{ tokenFile }, 'TOKEN_REQUIRED'],
+      [{ tokenFile: join(dataDir, 'missing') }, 'ENOENT'],
+    ]) {
+      const world = worldDef.create({ cfg: { enabled: true, port: 0, ...config }, dataDir, secret: () => '' });
+      await assert.rejects(() => world.start(createMockHost()), { code });
+    }
+    assert.equal(existsSync(join(dataDir, 'peer-stream.token')), false);
+  });
+
+  it('creates a private token on first start and reuses it after reload', async t => {
+    t.mock.property(process, 'env', {});
+    const botDir = makeTempDir();
+    const dataDir = join(botDir, 'data');
+    const tokenPath = join(dataDir, 'peer-stream.token');
+    const ctx = { cfg: { ...worldDef.defaults(), enabled: true, port: 0 }, dataDir, botDir, secret: () => '' };
+    worldDef.preflight(ctx);
+    assert.equal(existsSync(tokenPath), false);
+    const first = worldDef.create(ctx);
+    await first.start(createMockHost());
+    await first.stop();
+    const token = readFileSync(tokenPath, 'utf8').trim();
+    assert.match(token, /^[a-f0-9]{64}$/);
+    if (process.platform !== 'win32') assert.equal(statSync(tokenPath).mode & 0o777, 0o600);
+
+    const reloaded = worldDef.create(ctx);
+    t.after(() => reloaded.stop());
+    await reloaded.start(createMockHost());
+    assert.equal(readFileSync(tokenPath, 'utf8').trim(), token);
+    const res = await fetch(`http://127.0.0.1:${reloaded.address().port}/v1/status`, {
+      headers: { authorization: `Bearer ${token}` },
     });
-    await assert.rejects(() => noTokenWorld.start(createMockHost()), { code: 'TOKEN_REQUIRED' });
+    assert.equal(res.status, 200);
+  });
+
+  it('resolves direct, secret, environment and file tokens in order before auto-generation', async t => {
+    const env = {};
+    t.mock.property(process, 'env', env);
+    const dataDir = makeTempDir();
+    const tokenFile = join(dataDir, 'explicit.token');
+    writeFileSync(tokenFile, 'from-file', { mode: 0o600 });
+    for (const [config, envToken, expected] of [
+      [{ token: 'direct', tokenSecret: 'CUSTOM_TOKEN' }, 'from-env', 'direct'],
+      [{ tokenSecret: 'CUSTOM_TOKEN' }, 'from-env', 'from-secret'],
+      [{}, 'from-env', 'from-env'],
+      [{}, '', 'from-file'],
+    ]) {
+      env.PEER_STREAM_TOKEN = envToken;
+      const cfg = { enabled: true, port: 0, tokenFile, ...config };
+      const world = worldDef.create({ cfg, dataDir, secret: name => name === 'CUSTOM_TOKEN' ? 'from-secret' : '' });
+      await world.start(createMockHost());
+      try {
+        assert.equal(world.settings.inboundToken, expected);
+        assert.equal(existsSync(join(dataDir, 'peer-stream.token')), false);
+      } finally {
+        await world.stop();
+      }
+    }
   });
 
   it('returns 401 on missing/wrong token and 413 on request body > 256 KiB', async () => {

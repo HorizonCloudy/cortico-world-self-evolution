@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-dynamic-operator",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Zero-dependency Cortico World API 6 dynamic operator bridge and Experience Card injector for on-demand world mounting, subprocess isolation, and weak-model parity.",
   "main": "./src/world.mjs",

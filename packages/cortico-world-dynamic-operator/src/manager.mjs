@@ -788,7 +788,7 @@ export class DynamicWorldManager {
     };
   }
 
-  createOperatorBridgeTool(specOverride = {}) {
+  createOperatorBridgeTool(specOverride = {}, bundledExperienceCards = []) {
     return {
       name: specOverride.name ?? 'world_operator',
       description: specOverride.description ?? 'On-demand dynamic World operator bridge (catalog, mount, call, exec, unmount, status).',
@@ -815,8 +815,13 @@ export class DynamicWorldManager {
 
         try {
           switch (action) {
-            case 'catalog':
-              return JSON.stringify({ ok: true, catalog: this.listCatalog() });
+            case 'catalog': {
+              const catalog = this.listCatalog();
+              const hint = catalog.length === 0
+                ? 'Bridge ready. No Worlds registered. Use registry or registryPath to enable on-demand mounting. Experience cards are reference guides.'
+                : undefined;
+              return JSON.stringify({ ok: true, catalog, bundledExperienceCards, hint });
+            }
             case 'status':
               return JSON.stringify({
                 ok: true,
