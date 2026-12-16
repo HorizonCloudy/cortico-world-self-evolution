@@ -97,7 +97,12 @@ export function loadOrCreateInboundToken(dir) {
 
   mkdirSync(dir, { recursive: true });
   const token = randomBytes(32).toString('hex');
-  writeFileSync(path, `${token}\n`, { flag: 'wx', mode: 0o600 });
+  try {
+    writeFileSync(path, `${token}\n`, { flag: 'wx', mode: process.platform === 'win32' ? undefined : 0o600 });
+  } catch (error) {
+    if (error.code === 'EEXIST') return readTokenFile(path);
+    throw error;
+  }
   return token;
 }
 

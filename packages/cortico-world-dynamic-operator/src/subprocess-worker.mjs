@@ -204,7 +204,8 @@ async function handleRequest(msg) {
     worldInstance = null;
     toolMap.clear();
     sendResponse(id, { stopped: true });
-    setImmediate(() => process.exit(0));
+    // taskkill /T needs a live root PID. The Windows host reaps us after the ACK.
+    if (process.platform !== 'win32') setImmediate(() => process.exit(0));
     return;
   }
 

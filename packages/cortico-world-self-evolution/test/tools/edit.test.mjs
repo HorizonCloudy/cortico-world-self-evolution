@@ -22,8 +22,9 @@ test('workspaceWrite supports create/replace/append/exec, ignores legacy overwri
   // Create + exec (+x) + ignore overwrite:false
   const w1 = await workspaceWrite({ path: 'bin/run.sh', text: '#!/usr/bin/env bash\necho hi\n', exec: true, overwrite: false }, ctx);
   assert.ok(w1.split('\n')[0].length <= 160);
-  assert.match(w1.split('\n')[0], /^WRITE bin\/run\.sh \(\d+B, 2 lines, created, \+x\)$/);
-  assert.equal(Number((await stat(join(ctx.rootDir, 'bin/run.sh'))).mode & 0o111) !== 0, true);
+  if (process.platform === 'win32') assert.doesNotMatch(w1, /\+x/);
+  else assert.match(w1.split('\n')[0], /^WRITE bin\/run\.sh \(\d+B, 2 lines, created, \+x\)$/);
+  if (process.platform !== 'win32') assert.equal(Number((await stat(join(ctx.rootDir, 'bin/run.sh'))).mode & 0o111) !== 0, true);
 
   // Non-critical writes emit compact file-level preimage id + undo hint without touching line 0
   assert.match(w1, /^preimage: id=([a-z0-9-]+) \(wse undo \1\)$/m);

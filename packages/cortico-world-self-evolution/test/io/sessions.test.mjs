@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { mkdtempSync } from 'node:fs';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parseSessionSpec, SessionManager } from '../../src/io/sessions.mjs';
+import { windows } from '../commands.mjs';
 
+const shell = windows ? 'powershell' : 'bash';
 function makeTempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), 'wse-sessions-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -24,22 +25,24 @@ function isPidGone(pid) {
 }
 
 test('parseSessionSpec normalizes aliases, named sessions, custom bash fallback, and rejects invalid specs', () => {
-  assert.deepEqual(parseSessionSpec('bash'), { lang: 'bash', name: 'bash', key: 'bash' });
-  assert.deepEqual(parseSessionSpec('sh'), { lang: 'bash', name: 'bash', key: 'bash' });
+  assert.deepEqual(parseSessionSpec('bash'), { lang: shell, name: shell, key: shell });
+  assert.deepEqual(parseSessionSpec('sh'), { lang: shell, name: shell, key: shell });
   assert.deepEqual(parseSessionSpec('py'), { lang: 'python', name: 'python', key: 'python' });
   assert.deepEqual(parseSessionSpec('python3'), { lang: 'python', name: 'python', key: 'python' });
   assert.deepEqual(parseSessionSpec('js'), { lang: 'node', name: 'node', key: 'node' });
   assert.deepEqual(parseSessionSpec('python:analysis'), { lang: 'python', name: 'analysis', key: 'python:analysis' });
   assert.deepEqual(parseSessionSpec('py:analysis'), { lang: 'python', name: 'analysis', key: 'python:analysis' });
   assert.deepEqual(parseSessionSpec('node:repl'), { lang: 'node', name: 'repl', key: 'node:repl' });
-  assert.deepEqual(parseSessionSpec('dev'), { lang: 'bash', name: 'dev', key: 'bash:dev' });
+  assert.deepEqual(parseSessionSpec('dev'), { lang: shell, name: 'dev', key: shell + ':dev' });
 
+  assert.deepEqual(parseSessionSpec('pwsh:ops'), { lang: 'powershell', name: 'ops', key: 'powershell:ops' });
+  assert.equal(parseSessionSpec('shell').lang, shell);
   for (const bad of ['', '   ', 'ruby:app', 'python:', ':name', 'a:b:c', 'has space', 'a/b', '.', '..', 'bad\0']) {
     assert.throws(() => parseSessionSpec(bad), TypeError, `expected TypeError for ${JSON.stringify(bad)}`);
   }
 });
 
-test('bash session persists env/cwd, merges stdout+stderr, isolates exit codes, and recovers from exit/crash', async t => {
+test('default shell session persists env/cwd, merges stdout+stderr, isolates exit codes, and recovers from exit/crash', async t => {
   const dir = makeTempDir(t);
   const workA = join(dir, 'workA');
   const workB = join(dir, 'workB');
@@ -52,7 +55,7 @@ test('bash session persists env/cwd, merges stdout+stderr, isolates exit codes, 
     session: 'bash',
     cwd: workA,
     env: { INIT_ENV: 'from-init' },
-    script: 'export MY_VAR=alpha\ncd ../workB\nprintf "no-nl"',
+    script: windows ? '$env:MY_VAR="alpha"\ncd ../workB\n[Console]::Write("no-nl")' : 'export MY_VAR=alpha\ncd ../workB\nprintf "no-nl"',
     loginShell: false,
   });
   assert.equal(r1.code, 0);
@@ -63,32 +66,32 @@ test('bash session persists env/cwd, merges stdout+stderr, isolates exit codes, 
     session: 'bash',
     cwd: workA,
     env: { INIT_ENV: 'should-be-ignored' },
-    script: 'export LC_ALL=C\necho "$MY_VAR|$INIT_ENV|$(pwd)|中文🚀"\necho "ERR_LINE" >&2\nfalse',
+    script: windows ? '"$env:MY_VAR|$env:INIT_ENV|$pwd|中文🚀"\n[Console]::Error.WriteLine("ERR_LINE")\nthrow "failed"' : 'export LC_ALL=C\necho "$MY_VAR|$INIT_ENV|$(pwd)|中文🚀"\necho "ERR_LINE" >&2\nfalse',
   });
   assert.equal(r2.code, 1);
   const out2 = await readFile(r2.logPath, 'utf8');
-  assert.match(out2, /alpha\|from-init\|.*\/workB\|中文🚀/);
+  assert.match(out2, /alpha\|from-init\|.*[\\/]workB\|中文🚀/);
   assert.match(out2, /ERR_LINE/);
 
   // Syntax error inside eval does not kill bash session and returns exit code 2
-  const r3 = await sm.run({ session: 'bash', script: 'if true; then' });
-  assert.equal(r3.code, 2);
+  const r3 = await sm.run({ session: 'bash', script: windows ? 'if (' : 'if true; then' });
+  assert.equal(r3.code, windows ? 1 : 2);
 
-  // Bash variables & env stay clean without __wse_* leakage
-  const r4 = await sm.run({ session: 'bash', script: 'echo "STILL=$MY_VAR"; set | grep -E "^__wse_" || echo CLEAN_VARS' });
+  // Environment survives a failing command.
+  const r4 = await sm.run({ session: 'bash', script: windows ? '"STILL=$env:MY_VAR"' : 'echo "STILL=$MY_VAR"; set | grep -E "^__wse_" || echo CLEAN_VARS' });
   assert.equal(r4.code, 0);
   const out4 = await readFile(r4.logPath, 'utf8');
   assert.match(out4, /STILL=alpha/);
-  assert.match(out4, /CLEAN_VARS/);
+  if (!windows) assert.match(out4, /CLEAN_VARS/);
 
   // Explicit exit terminates session process; next call cleanly recreates a fresh session
   const rExit = await sm.run({ session: 'bash', script: 'echo BYE_BASH; exit 7' });
   assert.equal(rExit.code, 7);
   assert.match(await readFile(rExit.logPath, 'utf8'), /BYE_BASH/);
 
-  const rReborn = await sm.run({ session: 'bash', cwd: workA, script: 'echo "AFTER=${MY_VAR:-unset}|$(pwd)"' });
+  const rReborn = await sm.run({ session: 'bash', cwd: workA, script: windows ? 'if (!$env:MY_VAR) { "AFTER=unset|$pwd" }' : 'echo "AFTER=${MY_VAR:-unset}|$(pwd)"' });
   assert.equal(rReborn.code, 0);
-  assert.match(await readFile(rReborn.logPath, 'utf8'), /AFTER=unset\|.*\/workA/);
+  assert.match(await readFile(rReborn.logPath, 'utf8'), /AFTER=unset\|.*[\\/]workA/);
 });
 
 test('python session persists imports/state, catches SystemExit & tracebacks without dying, and isolates named sessions', async t => {
@@ -213,8 +216,8 @@ test('concurrent queued rebuild marks rebuilt command newSession=true and keeps 
   t.after(() => sm.dispose());
 
   const [r1, r2, r3] = await Promise.all([
-    sm.run({ session: 'bash:reborn-q', cwd: dirA, script: 'sleep 0.04; echo FIRST; exit 4', loginShell: false }),
-    sm.run({ session: 'bash:reborn-q', cwd: dirB, script: 'export REBORN_VAR=ok; pwd', loginShell: false }),
+    sm.run({ session: 'bash:reborn-q', cwd: dirA, script: 'echo FIRST; exit 4', loginShell: false }),
+    sm.run({ session: 'bash:reborn-q', cwd: dirB, script: windows ? '$REBORN_VAR="ok"; $pwd.Path' : 'export REBORN_VAR=ok; pwd', loginShell: false }),
     sm.run({ session: 'bash:reborn-q', cwd: dirA, script: 'echo "$REBORN_VAR"', loginShell: false }),
   ]);
   assert.equal(r1.code, 4);
@@ -222,13 +225,13 @@ test('concurrent queued rebuild marks rebuilt command newSession=true and keeps 
   assert.equal(r2.code, 0);
   assert.equal(r2.newSession, true);
   assert.equal(r2.diagnostic, undefined);
-  assert.equal((await readFile(r2.logPath, 'utf8')).trim(), dirB);
+  assert.equal(await realpath((await readFile(r2.logPath, 'utf8')).trim()), await realpath(dirB));
   assert.equal(r3.code, 0);
   assert.equal(r3.newSession, false);
-  assert.match(r3.diagnostic ?? '', /passed cwd=.*\/a was ignored/);
+  assert.match(r3.diagnostic ?? '', /passed cwd=.*[\\/]a was ignored/);
   assert.equal((await readFile(r3.logPath, 'utf8')).trim(), 'ok');
 
-  const r4 = await sm.run({ session: 'bash:reborn-q', script: 'echo "$REBORN_VAR:4"', loginShell: false });
+  const r4 = await sm.run({ session: 'bash:reborn-q', script: 'echo "${REBORN_VAR}:4"', loginShell: false });
   assert.equal(r4.newSession, false);
   assert.equal((await readFile(r4.logPath, 'utf8')).trim(), 'ok:4');
 });
@@ -306,8 +309,49 @@ test('background session commands support input(), until wait, tail, timeout, ma
   for (const pid of pids) {
     assert.equal(isPidGone(pid), true, `expected pid ${pid} to be gone after dispose()`);
   }
-  // Double-check via ps that no child/zombie process (other than ps itself) remains under this process
-  const psLines = execFileSync('ps', ['-o', 'pid=,stat=,comm=', '--ppid', String(process.pid)], { encoding: 'utf8' })
-    .split('\n').map(l => l.trim()).filter(l => l && !/\bps$/.test(l));
-  assert.deepEqual(psLines, [], `expected zero residual child/zombie processes, found: ${psLines.join('; ')}`);
+  assert.deepEqual(sm.listSessions(), []);
+  assert.equal(process.getActiveResourcesInfo().includes('ProcessWrap'), false);
+});
+
+test('standard pipes drain both streams before a new session command, even with split UTF-8 and no final newline', async t => {
+  const sm = new SessionManager({ stateDir: makeTempDir(t) });
+  t.after(() => sm.dispose());
+  for (const [session, script, next] of [
+    ['node', 'process.stderr.write("错".repeat(30000)); process.stdout.write("尾")', 'console.log("next")'],
+    ['python', 'import sys; sys.stderr.write("错" * 30000); sys.stdout.write("尾")', 'print("next")'],
+  ]) {
+    const first = await sm.run({ session, script, timeoutMs: 10000 });
+    const second = await sm.run({ session, script: next, timeoutMs: 10000 });
+    const text = await readFile(first.logPath, 'utf8');
+    assert.equal(text.replace('尾', ''), '错'.repeat(30000));
+    assert.equal((await readFile(second.logPath, 'utf8')).trim(), 'next');
+    assert.equal(second.newSession, false);
+  }
+});
+
+test('PowerShell flushes formatted objects, preserves native exit codes, and accepts UTF-8 input', async t => {
+  const dir = makeTempDir(t);
+  const sm = new SessionManager({ stateDir: dir });
+  t.after(() => sm.dispose());
+  const run = script => sm.run({ session: 'powershell', cwd: dir, script, timeoutMs: 15000 });
+  let first;
+  try { first = await run('$n = 42\n[pscustomobject]@{ Answer = $n }'); }
+  catch (error) {
+    if (windows || error.code !== 'ENOENT') throw error;
+    // PowerShell is optional on POSIX. A missing executable must release the session.
+    await sm.dispose();
+    assert.deepEqual(sm.listSessions(), []);
+    return;
+  }
+  assert.equal(first.code, 0);
+  assert.match(await readFile(first.logPath, 'utf8'), /Answer[\s\S]*42/);
+  const second = await run('node -e "process.exit(8)"');
+  assert.equal(second.code, 8);
+  assert.equal((await readFile(second.logPath, 'utf8')).trim(), '');
+  const bg = await sm.run({
+    session: 'pwsh', script: '"READY"; $line = [Console]::ReadLine(); "$line|$n"', waitSec: 0, timeoutMs: 10000,
+  });
+  assert.equal((await sm.wait(bg.id, { until: 'READY', waitSec: 5 })).matched, true);
+  assert.equal((await sm.input(bg.id, '中文', { waitSec: 5 })).code, 0);
+  assert.match(await readFile(bg.logPath, 'utf8'), /中文\|42/);
 });

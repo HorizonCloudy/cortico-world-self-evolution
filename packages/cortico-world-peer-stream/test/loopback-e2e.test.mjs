@@ -84,17 +84,19 @@ describe('dual-stream closed loop E2E', () => {
 
     const tokenFile = join(dir, 'peer.token');
     writeFileSync(tokenFile, `${inboundToken}\n`, { encoding: 'utf8', mode: 0o600 });
-    chmodSync(tokenFile, 0o600);
+    if (process.platform !== 'win32') chmodSync(tokenFile, 0o600);
 
-    // Reject insecure 0644 token file in peer-cli
-    const insecureFile = join(dir, 'insecure.token');
-    writeFileSync(insecureFile, `${inboundToken}\n`, { encoding: 'utf8', mode: 0o644 });
-    chmodSync(insecureFile, 0o644);
-    const insecureRun = await runCliSubprocess(['status', '--url', 'http://127.0.0.1:7811', '--token-file', insecureFile]);
-    assert.notEqual(insecureRun.status, 0);
-    assert.ok(insecureRun.stderr.includes('INSECURE_TOKEN_FILE'));
-    assert.equal(insecureRun.stdout.includes(inboundToken), false);
-    assert.equal(insecureRun.stderr.includes(inboundToken), false);
+    if (process.platform !== 'win32') {
+      // Reject insecure 0644 token file in peer-cli
+      const insecureFile = join(dir, 'insecure.token');
+      writeFileSync(insecureFile, `${inboundToken}\n`, { encoding: 'utf8', mode: 0o644 });
+      chmodSync(insecureFile, 0o644);
+      const insecureRun = await runCliSubprocess(['status', '--url', 'http://127.0.0.1:7811', '--token-file', insecureFile]);
+      assert.notEqual(insecureRun.status, 0);
+      assert.ok(insecureRun.stderr.includes('INSECURE_TOKEN_FILE'));
+      assert.equal(insecureRun.stdout.includes(inboundToken), false);
+      assert.equal(insecureRun.stderr.includes(inboundToken), false);
+    }
 
     const mainBrain = await startMockMainBrain({ expectedToken: callbackToken });
     const pushedEvents = [];

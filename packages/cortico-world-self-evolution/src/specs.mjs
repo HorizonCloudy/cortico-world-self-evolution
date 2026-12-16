@@ -9,9 +9,9 @@ const obj = (properties, required = []) =>
 export const TOOL_SUMMARIES = Object.freeze({
   workspace_read: { zh: '读取带行哈希锚的文本文件（支持范围、#符号与大纲折叠）或列目录。', en: 'Read line-anchored text files (with ranges/#symbol/outline) or list directories.' },
   workspace_edit: { zh: '通过行哈希锚或唯一旧文本原子修改文件，返回新鲜锚点与语法检查。', en: 'Atomically edit a file via line-hash anchors or unique old text.' },
-  workspace_write: { zh: '新建、整文件替换或追加写入文件（支持 +x），附写后语法检查。', en: 'Create, replace, or append a file (optional +x) with syntax check.' },
+  workspace_write: { zh: '新建、整文件替换或追加写入文件（POSIX 支持 +x），附写后语法检查。', en: 'Create, replace, or append a file (optional POSIX +x) with syntax check.' },
   workspace_search: { zh: 'ripgrep 内容检索（返回分组 N:hh| 锚）或按修改时间列文件。', en: 'ripgrep search (grouped N:hh| anchors) or list newest files.' },
-  workspace_run: { zh: '以宿主账户运行 bash 脚本、多步巡检或持久化会话（bash/python/node）。', en: 'Run bash scripts, multi-step checks, or persistent bash/python/node sessions.' },
+  workspace_run: { zh: '运行宿主脚本、多步巡检或持久会话（shell/python/node）。', en: 'Run host scripts, multi-step checks, or persistent shell/python/node sessions.' },
   workspace_job: { zh: '跟踪后台作业与会话：wait（支持 until 与 600s 上限）、tail、input、cancel、list。', en: 'Follow background jobs and sessions: wait (until & 600s cap), tail, input, cancel, or list.' },
 });
 
@@ -65,11 +65,11 @@ export function getWorkspaceSpecs(cfg = {}) {
     },
     {
       name: 'workspace_run', tags: ['act'],
-      description: 'Run bash on the host with full account rights, or reuse a persistent stateful session (`session`: bash, python, node, or `<lang>:<name>`). Pass `script`, or `steps` to run several scripts separately (each reports its own exit code; later steps still run after a failure; mutually exclusive with `session`). `stdin` feeds code or data verbatim. Long output is cut to head+tail and the full log path is returned. A command still running after `wait` seconds keeps going in the background; follow it with workspace_job.',
+      description: 'Run host scripts (Linux/macOS bash, Windows PowerShell). Pass script or independent steps. Steps accept script or command + args and continue after failures. Use stdin for one-shot input. After wait seconds, follow the background job via workspace_job. Truncated output includes the full log path.',
       parameters: obj({
         script: neStr, stdin: str,
-        session: { ...neStr, description: 'Reuse a persistent stateful session: bash, python, node, or <lang>:<name>.' },
-        steps: { type: 'array', minItems: 1, maxItems: 12, items: obj({ label: neStr, script: neStr, stdin: str }, ['script']) },
+        session: { ...neStr, description: 'Persistent shell, python, node or <lang>:<name>. On Windows shell/bash/sh use PowerShell (powershell/pwsh).' },
+        steps: { type: 'array', minItems: 1, maxItems: 12, items: obj({ label: neStr, script: neStr, command: neStr, args: { type: 'array', items: str }, stdin: str }) },
         cwd: neStr, env: { type: 'object', additionalProperties: str },
         wait: { type: 'integer', minimum: 0, maximum: MAX_WAIT_SEC, description: `Seconds before backgrounding (default ${waitDef}, max ${MAX_WAIT_SEC}).` },
         timeout: { type: 'integer', minimum: 1, description: 'Hard timeout in seconds (default none).' },

@@ -115,8 +115,8 @@
         "write"
       ],
       "summary": {
-        "zh": "新建、整文件替换或追加写入文件（支持 +x），附写后语法检查。",
-        "en": "Create, replace, or append a file (optional +x) with syntax check."
+        "zh": "新建、整文件替换或追加写入文件（POSIX 支持 +x），附写后语法检查。",
+        "en": "Create, replace, or append a file (optional POSIX +x) with syntax check."
       }
     },
     {
@@ -170,7 +170,7 @@
     },
     {
       "name": "workspace_run",
-      "description": "Run bash on the host with full account rights, or reuse a persistent stateful session (`session`: bash, python, node, or `<lang>:<name>`). Pass `script`, or `steps` to run several scripts separately (each reports its own exit code; later steps still run after a failure; mutually exclusive with `session`). `stdin` feeds code or data verbatim. Long output is cut to head+tail and the full log path is returned. A command still running after `wait` seconds keeps going in the background; follow it with workspace_job.",
+      "description": "Run host scripts (Linux/macOS bash, Windows PowerShell). Pass script or independent steps. Steps accept script or command + args and continue after failures. Use stdin for one-shot input. After wait seconds, follow the background job via workspace_job. Truncated output includes the full log path.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -184,7 +184,7 @@
           "session": {
             "type": "string",
             "minLength": 1,
-            "description": "Reuse a persistent stateful session: bash, python, node, or <lang>:<name>."
+            "description": "Persistent shell, python, node or <lang>:<name>. On Windows shell/bash/sh use PowerShell (powershell/pwsh)."
           },
           "steps": {
             "type": "array",
@@ -201,13 +201,20 @@
                   "type": "string",
                   "minLength": 1
                 },
+                "command": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "args": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
                 "stdin": {
                   "type": "string"
                 }
               },
-              "required": [
-                "script"
-              ],
               "additionalProperties": false
             }
           },
@@ -239,8 +246,8 @@
         "act"
       ],
       "summary": {
-        "zh": "以宿主账户运行 bash 脚本、多步巡检或持久化会话（bash/python/node）。",
-        "en": "Run bash scripts, multi-step checks, or persistent bash/python/node sessions."
+        "zh": "运行宿主脚本、多步巡检或持久会话（shell/python/node）。",
+        "en": "Run host scripts, multi-step checks, or persistent shell/python/node sessions."
       }
     },
     {
@@ -313,7 +320,7 @@
       "key": "worlds.workspace.envPrompt",
       "title": "自我进化 · 工具 · 环境提示词",
       "role": "envPrompt",
-      "content": "「自我进化」（workspace）：以宿主账户全权限读写本机文件、执行 bash，默认目录 `{{workspace.root}}`。\n- 读搜每行带锚 `行号:标签|`；已有文件用 `workspace_edit`，新文件用 `workspace_write`。\n{{workspace.syntaxHint | - 写入回执若报 `syntax` 错，说明内容在传输中受损或写错，立即按行号修复，不要整文件重写。}}\n- 多段巡检用 `workspace_run.steps`；`run`/`search` 超过 `wait` 秒（默认10秒）自动转后台（结束会自动唤醒你），用 `workspace_job.wait` 等结果。\n- 输出截断时按回执日志路径用 `workspace_read` 精读。\n"
+      "content": "「自我进化」（workspace）：宿主账户全权限，默认目录 `{{workspace.root}}`，脚本用 {{workspace.shell}}。\n- 读搜锚点 `行号:标签|`，已有文件用 `workspace_edit`，新文件用 `workspace_write`。\n{{workspace.syntaxHint | - 回执报 `syntax` 错，可能在传输中受损或写错，立即按行号修复。}}\n- 多步用 `workspace_run.steps`。run/search 超过 wait（默认10秒）转后台，结束会自动唤醒你。仅 Linux 用户级 systemd 可让普通命令跨重载保活（useScope）。\n- 用 `workspace_job.wait` 等结果，截断时用 `workspace_read` 读日志。\n"
     }
   ]
 }

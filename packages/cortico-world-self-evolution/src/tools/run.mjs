@@ -56,21 +56,25 @@ function resolveTimeoutMs(timeout, timeoutMs, fallbackSec) {
   return fallbackSec > 0 ? Math.round(fallbackSec * 1000) : undefined;
 }
 
-function resolveScript({ script, command, args }, prefix = '', { noExec = false } = {}) {
+function invocation({ script, command, args }, prefix = '', sessionLang) {
   const hasScript = script !== undefined;
   const hasCmd = command !== undefined || args !== undefined;
   if (hasScript === hasCmd) throw new TypeError(`${prefix}pass either script or command (+ args), not both`);
   if (hasScript) {
     if (typeof script !== 'string' || !script || script.includes('\0')) throw new TypeError(`${prefix}script must be a non-empty string`);
-    return script;
+    return { script };
   }
   const argv = args ?? [];
   if (typeof command !== 'string' || !command.trim() || command.includes('\0')
       || !Array.isArray(argv) || argv.some(a => typeof a !== 'string' || a.includes('\0'))) {
     throw new TypeError(`${prefix}command must be a non-empty string and args must be strings`);
   }
-  const cmdLine = [command, ...argv].map(shQuote).join(' ');
-  return noExec ? cmdLine : `exec ${cmdLine}`;
+  if (!sessionLang) return { command, args: argv };
+  if (sessionLang === 'powershell') {
+    const quoted = [command, ...argv].map(s => "'" + s.replaceAll("'", "''") + "'");
+    return { script: '& ' + quoted.join(' ') };
+  }
+  return { script: [command, ...argv].map(shQuote).join(' ') };
 }
 
 function allocateStepBudgets(done, rawBytes, avail) {
@@ -125,7 +129,7 @@ async function runSteps(steps, baseCwd, opts) {
     if (st.cwd !== undefined && (typeof st.cwd !== 'string' || !st.cwd.trim())) throw new TypeError(`steps[${i}].cwd must be non-empty`);
     if (st.maxOutputChars !== undefined && (!Number.isSafeInteger(st.maxOutputChars) || st.maxOutputChars < 1)) throw new TypeError(`steps[${i}].maxOutputChars invalid`);
     const label = (typeof st.label === 'string' && st.label.trim()) || (typeof st.name === 'string' && st.name.trim()) || `step-${i + 1}`;
-    return { label, script: resolveScript(st, `steps[${i}]: `), stdin: st.stdin, cwd: st.cwd !== undefined ? resolvePath(baseCwd, st.cwd) : baseCwd, maxChars: st.maxOutputChars };
+    return { label, invocation: invocation(st, `steps[${i}]: `), stdin: st.stdin, cwd: st.cwd !== undefined ? resolvePath(baseCwd, st.cwd) : baseCwd, maxChars: st.maxOutputChars };
   });
 
   const { jobManager, env, waitSec, timeoutMs, outputBudget, explicitBudget, maxLogBytes, loginShell, useScope, signal } = opts;
@@ -145,7 +149,7 @@ async function runSteps(steps, baseCwd, opts) {
 
     let res;
     try {
-      res = await jobManager.runWithWait({ script: st.script, stdin: st.stdin, cwd: st.cwd, env, waitSec: remWait, timeoutMs: remTimeout, maxLogBytes, loginShell, useScope, signal });
+      res = await jobManager.runWithWait({ ...st.invocation, stdin: st.stdin, cwd: st.cwd, env, waitSec: remWait, timeoutMs: remTimeout, maxLogBytes, loginShell, useScope, signal });
     } catch (err) {
       if (err?.name === 'AbortError' || err?.code === 'ABORT_ERR' || signal?.aborted || String(err?.message).includes('WORKSPACE_JOBS_CLOSED')) throw err;
       done.push({ label: st.label, ok: false, exitLabel: 127, durationMs: 0, text: err?.message ?? String(err), truncated: false, logPath: '' });
@@ -200,7 +204,7 @@ async function runSteps(steps, baseCwd, opts) {
   return [header, ...logs, body].filter(Boolean).join('\n');
 }
 
-/** Run a host bash script, sequential steps, or persistent stateful session with wait-to-background semantics. */
+/** Run a host shell script, sequential steps, or persistent stateful session with wait-to-background semantics. */
 export async function workspaceRun(args = {}, ctx = {}) {
   const signal = ctx?.signal;
   signal?.throwIfAborted();
@@ -236,20 +240,20 @@ export async function workspaceRun(args = {}, ctx = {}) {
   let res;
   if (session !== undefined) {
     const spec = parseSessionSpec(session);
-    if (spec.lang !== 'bash' && (command !== undefined || cmdArgs !== undefined)) {
-      throw new TypeError(`command/args is only supported for bash; pass script for ${spec.lang} sessions`);
+    if (!['bash', 'powershell'].includes(spec.lang) && (command !== undefined || cmdArgs !== undefined)) {
+      throw new TypeError(`command/args is only supported for shell sessions; pass script for ${spec.lang} sessions`);
     }
     if (stdin !== undefined) {
       throw new TypeError('session does not support stdin (persistent sessions never send EOF); embed data in script via a quoted heredoc (e.g. <<\'EOF\') or use workspace_job(action="input")');
     }
     res = await sessionManager.run({
-      session, script: resolveScript({ script, command, args: cmdArgs }, '', { noExec: true }),
+      session, ...invocation({ script, command, args: cmdArgs }, '', spec.lang),
       cwd: workDir, explicitCwd: cwd !== undefined, env: cleanEnv, waitSec, timeoutMs: effTimeoutMs, maxLogBytes, loginShell, signal,
     });
   } else {
     if (!jobManager) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
     res = await jobManager.runWithWait({
-      script: resolveScript({ script, command, args: cmdArgs }), stdin, cwd: workDir, env: cleanEnv,
+      ...invocation({ script, command, args: cmdArgs }), stdin, cwd: workDir, env: cleanEnv,
       waitSec, timeoutMs: effTimeoutMs, maxLogBytes, loginShell, useScope, signal,
     });
   }

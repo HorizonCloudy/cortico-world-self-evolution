@@ -9,6 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { JobManager, validateUntilRegex } from '../../src/io/jobs.mjs';
 import { cleanupSystemdService, inspectSystemdService, probeSystemdService } from '../../src/io/proc.mjs';
+import { node, delayed } from '../commands.mjs';
 
 const execFileAsync = promisify(execFile);
 const JOBS_MOD_URL = new URL('../../src/io/jobs.mjs', import.meta.url).href;
@@ -43,7 +44,7 @@ test('runWithWait backgrounds and persists after waitSec, and wait supports unti
   t.after(() => jm.dispose());
 
   const bg = await jm.runWithWait({
-    script: 'echo boot; sleep 0.12; echo "READY port=8080"; sleep 0.15; echo finished',
+    ...node('console.log("boot"); setTimeout(() => console.log("READY port=8080"), 120); setTimeout(() => console.log("finished"), 300)'),
     waitSec: 0.03,
     useScope: false,
   });
@@ -69,7 +70,7 @@ test('runWithWait backgrounds and persists after waitSec, and wait supports unti
 
   // G4: unawaited background completion DOES emit onEvent with full record metadata
   const bg2 = await jm.runWithWait({
-    script: 'sleep 0.08; echo bg2-done; exit 2',
+    ...delayed(80, 'bg2-done', 2),
     waitSec: 0,
     useScope: false,
   });
@@ -96,7 +97,7 @@ test('validateUntilRegex rejects empty, >256, invalid syntax, ReDoS nested quant
   assert.ok(validateUntilRegex('READY(?: port=\\d+)?'));
   assert.ok(validateUntilRegex('(ERROR|WARN)+'));
 
-  const bg1 = await jm.runWithWait({ script: 'sleep 5', waitSec: 0, useScope: false });
+  const bg1 = await jm.runWithWait({ ...delayed(5000, ''), waitSec: 0, useScope: false });
   await assert.rejects(jm.wait(bg1.id, { waitSec: 601 }), /600/);
   await assert.rejects(jm.wait(bg1.id, { waitSec: -1 }), /600/);
   await assert.rejects(jm.wait(bg1.id, { waitSec: 5, until: '(a+)+' }), /WORKSPACE_JOB_INVALID_UNTIL/);
@@ -109,7 +110,7 @@ test('validateUntilRegex rejects empty, >256, invalid syntax, ReDoS nested quant
 
   // Long line > 4096 chars is sliced to 4096 chars before matching
   const bg2 = await jm.runWithWait({
-    script: 'python3 -c "print(\'A\'*4100 + \'TAIL_TOKEN\')"',
+    ...node('console.log("A".repeat(4100) + "TAIL_TOKEN")'),
     waitSec: 0,
     useScope: false,
   });
@@ -123,7 +124,7 @@ test('validateUntilRegex rejects empty, >256, invalid syntax, ReDoS nested quant
 
   // Sequential multi-step `until` does not skip subsequent lines in the same write burst
   const bg3 = await jm.runWithWait({
-    script: 'printf "STEP1\\nSTEP2\\nSTEP3\\n"; sleep 0.1',
+    ...node('console.log("STEP1\\nSTEP2\\nSTEP3"); setTimeout(() => {}, 100)'),
     waitSec: 0,
     useScope: false,
   });
@@ -142,7 +143,7 @@ test('scanLogForRegex handles invalid UTF-8 (0xff) and >64KB multi-byte logs acr
 
   // 1) Invalid UTF-8 byte 0xff in prior line must not shift offset into subsequent line
   const bgBadUtf8 = await jm.runWithWait({
-    script: 'python3 -c \'import sys, time; sys.stdout.buffer.write(b"foo\\xffbar\\nREADY port=8080\\n"); sys.stdout.buffer.flush(); time.sleep(0.5)\'',
+    ...node('process.stdout.write(Buffer.from("foo\\xffbar\\nREADY port=8080\\n", "latin1")); setTimeout(() => {}, 500)'),
     waitSec: 0,
     useScope: false,
   });
@@ -155,7 +156,7 @@ test('scanLogForRegex handles invalid UTF-8 (0xff) and >64KB multi-byte logs acr
 
   // 2) >64KB Chinese log where initial (size - 64KB) lands inside a 3-byte UTF-8 char
   const bgLarge = await jm.runWithWait({
-    script: 'python3 -c \'import sys, time; sys.stdout.buffer.write(("中"*25000 + "X\\nSTEP1\\nSTEP2\\n").encode("utf-8")); sys.stdout.buffer.flush(); time.sleep(0.6)\'',
+    ...node('console.log("中".repeat(25000) + "X\\nSTEP1\\nSTEP2"); setTimeout(() => {}, 600)'),
     waitSec: 0,
     useScope: false,
   });
@@ -223,7 +224,7 @@ test('JobManager handles persisted running jobs after restart: converges dead PI
     const childCode = `
       import { JobManager } from ${JSON.stringify(JOBS_MOD_URL)};
       const jm = new JobManager({ stateDir: ${JSON.stringify(stateDir)} });
-      const bg = await jm.runWithWait({ script: 'sleep 20', waitSec: 0, useScope: ${useScope} });
+      const bg = await jm.runWithWait({ command: process.execPath, args: ['-e', 'setTimeout(() => {}, 20000)'], waitSec: 0, useScope: ${useScope} });
       console.log(JSON.stringify(bg));
       process.exit(0);
     `;
@@ -231,7 +232,7 @@ test('JobManager handles persisted running jobs after restart: converges dead PI
     const bg = JSON.parse(stdout.trim());
     t.after(async () => {
       if (bg.unit) await cleanupSystemdService(bg.unit);
-      try { process.kill(-bg.pid, 'SIGKILL'); } catch {}
+      if (process.platform !== 'win32') try { process.kill(-bg.pid, 'SIGKILL'); } catch {}
       try { process.kill(bg.pid, 'SIGKILL'); } catch {}
     });
 

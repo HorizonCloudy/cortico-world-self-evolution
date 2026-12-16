@@ -1,6 +1,6 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -24,7 +24,7 @@ function makeTempDir() {
 function makeTokenFile(dir, name, token) {
   const p = join(dir, name);
   writeFileSync(p, `${token}\n`, { mode: 0o600 });
-  chmodSync(p, 0o600);
+  if (process.platform !== 'win32') chmodSync(p, 0o600);
   return p;
 }
 
@@ -865,9 +865,17 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     cleanups.push(() => world.stop());
 
     const baseUrl = `http://127.0.0.1:${world.address().port}`;
-    const peerCliWrapper = join(dir, 'peer-cli');
-    writeFileSync(peerCliWrapper, `#!/usr/bin/env bash\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CLI_PATH)} "$@"\n`, { mode: 0o755 });
-    chmodSync(peerCliWrapper, 0o755);
+    const windows = process.platform === 'win32';
+    const peerCliWrapper = join(dir, windows ? 'peer-cli.cmd' : 'peer-cli');
+    if (windows) {
+      writeFileSync(peerCliWrapper, `@echo off\r\n"${process.execPath}" "${CLI_PATH}" %*\r\n`);
+    } else {
+      writeFileSync(peerCliWrapper, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CLI_PATH)} "$@"\n`, { mode: 0o755 });
+    }
+    const python = [['python3'], ['python'], ['py', '-3']].find(([bin, ...args]) =>
+      spawnSync(bin, [...args, '-c', 'import sys; assert sys.version_info >= (3, 10)'], { windowsHide: true }).status === 0);
+    assert.ok(python, 'dispatch integration requires Python 3.10+');
+    const dispatch = args => runSubprocess(python[0], [...python.slice(1), DISPATCH_SCRIPT, ...args], { PYTHONUTF8: '1' });
 
     const targetsFile = join(dir, 'dispatch-targets.json');
     const episodesFile = join(dir, 'episodes.jsonl');
@@ -886,7 +894,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     }), 'utf8');
 
     // 1. dispatch status workerA --json (idle)
-    const stIdle = await runSubprocess(DISPATCH_SCRIPT, [
+    const stIdle = await dispatch([
       'status', 'workerA', '--targets-file', targetsFile, '--json',
     ]);
     assert.equal(stIdle.status, 0, stIdle.stderr);
@@ -897,7 +905,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     assert.ok(stIdleObj.targets.workerA.raw.includes('lastReportSeq=0'));
 
     // 2. dispatch send --to workerA
-    const sendRes = await runSubprocess(DISPATCH_SCRIPT, [
+    const sendRes = await dispatch([
       'send', '--to', 'workerA',
       '--task', 'sample-smoke',
       '--goal', 'Verify dispatch CLI compat',
@@ -915,7 +923,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     assert.ok(sendObj.postStatus.raw.includes('assignmentRev=1'));
 
     // 3. dispatch steer --to workerA
-    const steerRes = await runSubprocess(DISPATCH_SCRIPT, [
+    const steerRes = await dispatch([
       'steer', '--to', 'workerA',
       '--task', 'sample-smoke',
       '--text', 'Proceed to hop 2',
@@ -950,7 +958,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     assert.ok(repCliRes.stdout.includes('reportSeq=1'));
 
     // 5. dispatch cancel --to workerA
-    const cancelRes = await runSubprocess(DISPATCH_SCRIPT, [
+    const cancelRes = await dispatch([
       'cancel', '--to', 'workerA',
       '--task', 'sample-smoke',
       '--text', 'Smoke finished',
@@ -962,7 +970,7 @@ describe('v0.2.4 static ENV_PROMPT (KV prefix preservation) & tail gauge', () =>
     const cancelObj = JSON.parse(cancelRes.stdout);
     assert.equal(cancelObj.ok, true);
 
-    const stFinal = await runSubprocess(DISPATCH_SCRIPT, [
+    const stFinal = await dispatch([
       'status', 'workerA', '--targets-file', targetsFile, '--json',
     ]);
     assert.equal(stFinal.status, 0, stFinal.stderr);

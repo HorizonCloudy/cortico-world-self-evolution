@@ -1,13 +1,14 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, fstatSync, statSync, watch } from 'node:fs';
+import { fstatSync, statSync, watch } from 'node:fs';
 import { chmod, mkdir, open, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { constants as osConstants, tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { trimHeadTailBytes } from '../algos/budget.mjs';
 import { utf8ByteLength } from '../algos/lines.mjs';
+import { privateMode, shellSpec, taskkillArgs, windows } from './platform.mjs';
 
 const execFileAsync = promisify(execFile);
 const PACKAGE_BIN_DIR = fileURLToPath(new URL('../../bin', import.meta.url));
@@ -30,13 +31,15 @@ const SENSITIVE_ENV_KEY_RE = /^(?:ANTHROPIC_|OPENAI_)|(?:^|_)(?:API_?KEY|TOKEN|S
 export const isSensitiveEnvKey = key => typeof key === 'string' && SENSITIVE_ENV_KEY_RE.test(key);
 
 export function buildChildEnv(baseEnv = process.env, extraEnv, stateDir) {
+  // Normalize Path before merging. Windows treats PATH and Path as the same key.
+  const envKey = key => windows && key.toUpperCase() === 'PATH' ? 'PATH' : key;
   const merged = {};
   for (const [k, v] of Object.entries(baseEnv ?? {})) {
-    if (v !== undefined && !isSensitiveEnvKey(k)) merged[k] = v;
+    if (v !== undefined && !isSensitiveEnvKey(k)) merged[envKey(k)] = v;
   }
   for (const [k, v] of Object.entries(extraEnv ?? {})) {
-    if (v === undefined) delete merged[k];
-    else merged[k] = v;
+    if (v === undefined) delete merged[envKey(k)];
+    else merged[envKey(k)] = v;
   }
   const curPath = typeof merged.PATH === 'string' ? merged.PATH : '';
   const parts = curPath ? curPath.split(delimiter) : [];
@@ -183,21 +186,21 @@ export const probeSystemdScope = probeSystemdService;
 
 /** Query transient systemd user service state and exit details. */
 export async function inspectSystemdService(unit, { processEnv = process.env } = {}) {
-  if (!unit) return null;
+  if (process.platform !== 'linux' || !unit) return null;
   const res = await runQuiet('systemctl', ['--user', 'show', unit, '-p', SYSTEMD_SHOW_PROPS], processEnv, 3000);
   return res ? parseSystemdShow(res.stdout, unit) : null;
 }
 
 /** Synchronously query transient systemd user service state (for constructor/list reconciliation). */
 export function inspectSystemdServiceSync(unit, { processEnv = process.env } = {}) {
-  if (!unit) return null;
+  if (process.platform !== 'linux' || !unit) return null;
   const stdout = runQuietSync('systemctl', ['--user', 'show', unit, '-p', SYSTEMD_SHOW_PROPS], processEnv, 3000);
   return stdout !== null ? parseSystemdShow(stdout, unit) : null;
 }
 
 /** Stop and reset a transient systemd user service so exited/failed units leave zero residue. */
 export async function cleanupSystemdService(unit, { processEnv = process.env } = {}) {
-  if (!unit) return false;
+  if (process.platform !== 'linux' || !unit) return false;
   await runQuiet('systemctl', ['--user', 'stop', unit], processEnv, 3000);
   await runQuiet('systemctl', ['--user', 'reset-failed', unit], processEnv, 1500);
   return true;
@@ -205,30 +208,41 @@ export async function cleanupSystemdService(unit, { processEnv = process.env } =
 
 /** Synchronously stop and reset a transient systemd user service. */
 export function cleanupSystemdServiceSync(unit, { processEnv = process.env } = {}) {
-  if (!unit) return false;
+  if (process.platform !== 'linux' || !unit) return false;
   runQuietSync('systemctl', ['--user', 'stop', unit], processEnv, 3000);
   runQuietSync('systemctl', ['--user', 'reset-failed', unit], processEnv, 1500);
   return true;
 }
 
-/** Kill an entire process tree via -pid process group and optional transient systemd unit. */
-export async function killProcessTree(pid, { unit, processEnv } = {}) {
-  const hasPid = Number.isInteger(pid) && pid > 0;
-  if (hasPid) {
-    try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
-    try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+function killDirect(pid, child) {
+  if (windows && child) {
+    try { child.kill(); } catch { /* already exited */ }
+    return;
   }
+  if (!windows) {
+    try { process.kill(-pid, 'SIGKILL'); } catch { /* no process group */ }
+  }
+  try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ }
+}
+
+const killOptions = { windowsHide: true, timeout: 5000, stdio: 'ignore' };
+
+export async function killProcessTree(pid, { unit, processEnv, child } = {}) {
+  const hasPid = Number.isInteger(pid) && pid > 0;
+  if (hasPid && windows) {
+    try { await execFileAsync('taskkill', taskkillArgs(pid), killOptions); }
+    catch { killDirect(pid, child); }
+  } else if (hasPid) killDirect(pid);
   if (unit) await cleanupSystemdService(unit, { processEnv });
   return Boolean(hasPid || unit);
 }
 
-/** Synchronously kill an entire process tree via -pid process group and optional transient systemd unit. */
-export function killProcessTreeSync(pid, { unit, processEnv } = {}) {
+export function killProcessTreeSync(pid, { unit, processEnv, child } = {}) {
   const hasPid = Number.isInteger(pid) && pid > 0;
-  if (hasPid) {
-    try { process.kill(-pid, 'SIGKILL'); } catch { /* ignore */ }
-    try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
-  }
+  if (hasPid && windows) {
+    try { execFileSync('taskkill', taskkillArgs(pid), killOptions); }
+    catch { killDirect(pid, child); }
+  } else if (hasPid) killDirect(pid);
   if (unit) cleanupSystemdServiceSync(unit, { processEnv });
   return Boolean(hasPid || unit);
 }
@@ -242,10 +256,14 @@ export function buildDiagnostic(reason, finalBytes, maxLogBytes, timeoutMs) {
 
 /** Spawn a shell command via transient systemd .service (survives reload) or direct spawn fallback. */
 export async function runProcess({
-  script, stdin, cwd = process.cwd(), env, logPath, stdinPath, jobId, stateDir,
+  script, command, args: argv = [], stdin, cwd = process.cwd(), env, logPath, stdinPath, jobId, stateDir,
   maxLogBytes = DEFAULT_MAX_LOG_BYTES, timeoutMs, signal, useScope = true, loginShell = true, systemdBin,
 } = {}) {
-  if (typeof script !== 'string') throw new TypeError('script must be a string');
+  if (command === undefined) {
+    if (typeof script !== 'string') throw new TypeError('script must be a string');
+  } else if (script !== undefined || typeof command !== 'string' || !command || !Array.isArray(argv) || argv.some(a => typeof a !== 'string')) {
+    throw new TypeError('pass script or command with string args');
+  }
   if (!Number.isFinite(maxLogBytes) || maxLogBytes < 0) throw new TypeError('maxLogBytes must be non-negative');
   if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 0)) throw new TypeError('timeoutMs must be >= 0');
   if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${cwd}`);
@@ -257,8 +275,8 @@ export async function runProcess({
   const service = useScope ? await probeSystemdService({ systemdBin, processEnv: spawnEnv }) : null;
   signal?.throwIfAborted();
 
-  const shellBin = existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
-  const shellArgs = [loginShell ? '-lc' : '-c', script];
+  const { bin: shellBin, args: shellArgs, fileSource } = command === undefined
+    ? shellSpec(script, loginShell, spawnEnv.PATH) : { bin: command, args: argv };
   const startedAt = performance.now();
 
   if (service) {
@@ -267,7 +285,7 @@ export async function runProcess({
     const hasNonEmptyStdin = typeof stdin === 'string' && stdin.length > 0;
     const resolvedStdin = hasNonEmptyStdin ? (stdinPath ?? join(dirname(resolvedLog), `.stdin-${tag}`)) : null;
 
-    const logHandle = await open(resolvedLog, 'w', 0o600);
+    const logHandle = await open(resolvedLog, 'w', privateMode);
     await logHandle.close().catch(() => {});
     if (resolvedStdin) {
       await writeFile(resolvedStdin, stdin, { mode: 0o600 });
@@ -398,17 +416,27 @@ export async function runProcess({
   }
 
   // Direct spawn fallback (useScope: false, non-Linux, or systemd unavailable)
-  const logHandle = await open(resolvedLog, 'w', 0o600);
-  let child;
+  const logHandle = await open(resolvedLog, 'w', privateMode);
+  let child, scriptPath;
+  const closeFiles = async () => {
+    await logHandle.close().catch(() => {});
+    if (scriptPath) await unlink(scriptPath).catch(() => {});
+  };
   try {
+    if (fileSource) {
+      scriptPath = resolve(dirname(resolvedLog), `.wse-${randomUUID()}.ps1`);
+      await writeFile(scriptPath, fileSource, { flag: 'wx' });
+      shellArgs.push('-File', scriptPath);
+    }
+    signal?.throwIfAborted();
     const hasStdin = stdin !== undefined && stdin !== null;
     child = spawn(shellBin, shellArgs, {
       cwd, env: spawnEnv, stdio: [hasStdin ? 'pipe' : 'ignore', logHandle.fd, logHandle.fd],
-      detached: true, windowsHide: true,
+      detached: !windows, windowsHide: true,
     });
     if (hasStdin && child.stdin) { child.stdin.on('error', () => {}); child.stdin.end(stdin); }
   } catch (err) {
-    await logHandle.close().catch(() => {});
+    await closeFiles();
     throw err;
   }
 
@@ -419,7 +447,7 @@ export async function runProcess({
   };
   const cancel = (why = 'aborted') => {
     if (settled) return Promise.resolve(true);
-    if (!stopReason) { stopReason = why; stopPromise = killProcessTree(child.pid, { processEnv: spawnEnv }); }
+    if (!stopReason) { stopReason = why; stopPromise = killProcessTree(child.pid, { child }); }
     return stopPromise;
   };
   const onAbort = () => { cancel('aborted'); };
@@ -437,7 +465,7 @@ export async function runProcess({
     signal?.removeEventListener('abort', onAbort);
     finalBytes = getLogSize();
     fdClosed = true;
-    await logHandle.close().catch(() => {});
+    await closeFiles();
   };
 
   const done = new Promise((resolve, reject) => {
@@ -451,7 +479,7 @@ export async function runProcess({
       const logLimitExceeded = stopReason === 'log_limit_exceeded' || finalBytes > maxLogBytes;
       const reason = stopReason ?? (logLimitExceeded ? 'log_limit_exceeded' : null);
       resolve({
-        code, signal: exitSignal, durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
+        code: stopReason ? null : code, signal: stopReason ? 'SIGKILL' : exitSignal, durationMs: Math.max(0, Math.round(performance.now() - startedAt)),
         logPath: resolvedLog, logBytes: finalBytes, logLimitExceeded, reason,
         diagnostic: buildDiagnostic(reason, finalBytes, maxLogBytes, timeoutMs),
         scoped: false, backend: 'spawn',

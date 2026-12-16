@@ -32,15 +32,15 @@ function tailLines(text, maxLines = 12) {
 const REPO = 'https://github.com/rtmhjx/cortico-world-self-evolution';
 const PACKAGES = [
   {
-    id: 'self_evolution', version: '3.0.3', tests: 99, prepack: true,
+    id: 'self_evolution', version: '3.1.0', tests: 110, prepack: true,
     bin: { wse: 'bin/wse.mjs' }, extras: ['assets', 'bin', 'skills'],
   },
   {
-    id: 'peer_stream', version: '0.2.7', tests: 39,
+    id: 'peer_stream', version: '0.2.7', tests: 40,
     bin: { 'peer-cli': 'src/peer-cli.mjs' }, extras: ['deploy'],
   },
   {
-    id: 'dynamic_operator', version: '0.1.1', tests: 16, prepack: true,
+    id: 'dynamic_operator', version: '0.1.1', tests: 19, prepack: true,
     extras: ['experience-cards', 'examples', 'scripts'],
   },
 ];
@@ -74,6 +74,10 @@ function verifyPack({ cwd, pkg }, stdout) {
     assert.equal(manifest[key], pkg[key]);
     assert.equal(pack[key], pkg[key]);
   }
+  assert.deepEqual(manifest.os, ['linux', 'darwin', 'win32']);
+  assert.equal(manifest.engines.node, '>=24');
+  assert.equal(manifest.type, 'module');
+  assert.deepEqual(Object.keys(manifest.dependencies ?? {}), []);
   assert.equal(manifest.license, 'MIT');
   assert.equal(manifest.author, 'rtmhjx (https://github.com/rtmhjx)');
   assert.equal(manifest.homepage, REPO + '#readme');

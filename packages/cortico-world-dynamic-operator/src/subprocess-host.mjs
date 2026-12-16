@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { DynamicWorldError, ERR } from './errors.mjs';
@@ -6,24 +6,20 @@ import { DynamicWorldError, ERR } from './errors.mjs';
 const WORKER_PATH = fileURLToPath(new URL('./subprocess-worker.mjs', import.meta.url));
 const MAX_STDERR_LINES = 40;
 
-function killProcessGroup(pid, proc, signal = 'SIGKILL') {
-  if (process.platform !== 'win32' && Number.isInteger(pid) && pid > 0) {
-    try {
-      process.kill(-pid, signal);
-      return true;
-    } catch (err) {
-      if (err?.code === 'ESRCH') return false;
-    }
+export async function killProcessTree(proc, platform = process.platform, run = execFile) {
+  const pid = proc?.pid;
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (platform === 'win32') {
+    if (proc.exitCode != null || proc.signalCode != null) return;
+    const killed = await new Promise(resolve => {
+      run('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 },
+        error => resolve(!error));
+    });
+    if (!killed) proc.kill();
+  } else {
+    try { process.kill(-pid, 'SIGKILL'); }
+    catch { if (proc.exitCode == null && proc.signalCode == null) proc.kill('SIGKILL'); }
   }
-  if (proc) {
-    try {
-      proc.kill(signal);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-  return false;
 }
 
 function appendLogRing(ring, chunk) {
@@ -37,7 +33,7 @@ function appendLogRing(ring, chunk) {
 /**
  * Wraps an external API 6 ESM World module in an isolated child process.
  * Communicates via JSON-RPC 2.0 over Node IPC or stdio NDJSON, and reaps
- * the entire process group (-pid) via SIGKILL if stop() exceeds stopGraceMs.
+ * the worker tree after shutdown or when the grace period expires.
  */
 export function createSubprocessWorldFactory({
   id,
@@ -84,6 +80,9 @@ export function createSubprocessWorldFactory({
       let envVars = {};
       let resolvedEnvPromptTemplate = envPromptTemplate;
       let exitInfo = null;
+      let exited, stopping, killing;
+      let forced = false;
+      const reap = () => (killing ??= killProcessTree(child));
       const stderrTail = [];
       const pending = new Map();
 
@@ -209,6 +208,9 @@ export function createSubprocessWorldFactory({
           },
         })),
         async start(host) {
+          if (child) throw new DynamicWorldError(ERR.SUBPROCESS_ERROR, `Worker "${id}" already started`);
+          stopping = killing = null;
+          forced = false;
           stderrTail.length = 0;
           exitInfo = null;
           const workerFlag = transport === 'stdio' ? '--stdio' : '--ipc';
@@ -218,11 +220,18 @@ export function createSubprocessWorldFactory({
 
           const proc = spawn(process.execPath, [WORKER_PATH, workerFlag], {
             detached: process.platform !== 'win32',
+            windowsHide: true,
             stdio,
             cwd: cwd || process.cwd(),
             env: env ? { ...process.env, ...env } : process.env,
           });
           child = proc;
+          const closed = Promise.withResolvers();
+          exited = closed.promise;
+          const onError = error => rejectAll(`Worker "${id}": ${error.message}`);
+          proc.on('error', onError);
+          proc.stdin?.on('error', onError);
+          proc.once('close', closed.resolve); // also emitted when spawn fails without exit
 
           if (transport === 'stdio') {
             let stdoutBuf = '';
@@ -259,8 +268,9 @@ export function createSubprocessWorldFactory({
               pgid: process.platform !== 'win32' ? (proc.pid ?? null) : null,
               code,
               signal,
-              killedByGroup: exitInfo?.killedByGroup === true,
+              killedByGroup: forced,
             };
+            closed.resolve();
             onProcessExit(exitInfo);
           });
 
@@ -286,56 +296,47 @@ export function createSubprocessWorldFactory({
             throw error;
           }
         },
-        async stop() {
+        async forceStop() {
+          if (!child) return;
+          forced = true;
+          await reap();
+          await exited;
+          await stopping;
+        },
+        stop() {
+          if (stopping) return stopping;
           const proc = child;
-          if (!proc) return;
-          const pid = proc.pid;
-          if (proc.exitCode !== null || proc.signalCode !== null) {
-            killProcessGroup(pid, null, 'SIGKILL');
-            proc.stdin?.destroy();
-            proc.stdout?.destroy();
-            proc.stderr?.destroy();
-            child = null;
-            return;
-          }
-
-          const exitPromise = new Promise((resolve) => {
-            proc.once('exit', (code, signal) => resolve({ code, signal }));
-          });
-
-          let killedByGroup = false;
-          let graceTimer = null;
-          try {
-            const stopReq = rpc('world/stop');
-            stopReq.catch(() => {});
-
-            await Promise.race([
-              exitPromise,
-              new Promise((_, reject) => {
-                graceTimer = setTimeout(() => reject(new Error('STOP_GRACE_EXCEEDED')), stopGraceMs);
-                graceTimer.unref?.();
-              }),
-            ]);
-          } catch {
-            killedByGroup = true;
-            killProcessGroup(pid, proc, 'SIGKILL');
-            await Promise.race([
-              exitPromise,
-              new Promise((resolve) => {
-                const t = setTimeout(resolve, 500);
-                t.unref?.();
-              }),
-            ]);
-          } finally {
-            if (graceTimer) clearTimeout(graceTimer);
-            // Sweep any surviving grandchildren that inherited the worker process group
-            killProcessGroup(pid, null, 'SIGKILL');
-            if (exitInfo) exitInfo.killedByGroup = exitInfo.killedByGroup || killedByGroup;
-            proc.stdin?.destroy();
-            proc.stdout?.destroy();
-            proc.stderr?.destroy();
-            child = null;
-          }
+          if (!proc) return Promise.resolve();
+          stopping = (async () => {
+            let timer;
+            try {
+              if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
+                // On Windows the worker waits after its ACK so taskkill can still find descendants.
+                const ack = rpc('world/stop');
+                const graceful = process.platform === 'win32' ? ack : ack.then(() => exited);
+                await Promise.race([
+                  graceful.catch(() => { if (!exitInfo) forced = true; }),
+                  exited,
+                  new Promise(resolve => {
+                    timer = setTimeout(() => { forced = true; resolve(); }, stopGraceMs);
+                    timer.unref();
+                  }),
+                ]);
+              }
+              clearTimeout(timer);
+              await reap();
+              await exited;
+            } finally {
+              clearTimeout(timer);
+              rejectAll(`Worker "${id}" stopped`);
+              proc.stdin?.destroy();
+              proc.stdout?.destroy();
+              proc.stderr?.destroy();
+              if (proc.connected) proc.disconnect();
+              child = null;
+            }
+          })();
+          return stopping;
         },
       };
 

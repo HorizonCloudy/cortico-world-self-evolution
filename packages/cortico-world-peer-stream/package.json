@@ -18,8 +18,8 @@
   },
   "os": [
     "linux",
-    "win32",
-    "darwin"
+    "darwin",
+    "win32"
   ],
   "keywords": [
     "cortico-world",

@@ -7,6 +7,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  writeFileSync,
   rmSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -123,12 +124,25 @@ describe('allowSelfPatch=false gate & worker-persona.mjs', () => {
     copyFileSync(FIXTURE_TOOLS_SRC, toolsCopy);
     copyFileSync(FIXTURE_BOT_SRC, botCopy);
 
-    const patchText = readFileSync(PATCH_FILE, 'utf8');
-    const patchRes = spawnSync('patch', ['-d', dir, '-p1', '--fuzz=0'], {
-      input: patchText,
-      encoding: 'utf8',
-    });
-    assert.equal(patchRes.status, 0, patchRes.stderr || patchRes.stdout);
+    // Apply each hunk with exact context, including on hosts without GNU patch.
+    const patchText = readFileSync(PATCH_FILE, 'utf8').replaceAll('\r\n', '\n');
+    for (const file of patchText.split(/^--- a\//m).slice(1)) {
+      const [header, ...hunks] = file.split(/^@@ /m);
+      const [name, dest] = header.split('\n');
+      assert.equal(dest, '+++ b/' + name);
+      const target = join(dir, name);
+      const lines = readFileSync(target, 'utf8').split(/\r?\n/);
+      for (const hunk of hunks) {
+        const [info, ...rows] = hunk.slice(0, -1).split('\n');
+        const [, count, start, size] = info.match(/^-\d+,(\d+) \+(\d+),(\d+) @@/);
+        const before = rows.filter(r => r[0] !== '+').map(r => r.slice(1));
+        const after = rows.filter(r => r[0] !== '-').map(r => r.slice(1));
+        assert.equal(before.length, Number(count));
+        assert.equal(after.length, Number(size));
+        assert.deepEqual(lines.splice(Number(start) - 1, before.length, ...after), before);
+      }
+      writeFileSync(target, lines.join('\n'));
+    }
 
     // Syntax check patched persona-bot.mjs
     const syntaxRes = spawnSync(process.execPath, ['--check', botCopy], { encoding: 'utf8' });

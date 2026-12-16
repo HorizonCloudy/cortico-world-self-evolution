@@ -687,15 +687,23 @@ export function readStateFile(filePath) {
   };
 }
 
-export function writeStateFileAtomic(filePath, state) {
+export function writeStateFileAtomic(filePath, state, replace = renameSync) {
   if (!filePath) return;
   const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const windows = process.platform === 'win32';
+  mkdirSync(dir, { recursive: true, mode: windows ? undefined : 0o700 });
   const tmpPath = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
   try {
-    writeFileSync(tmpPath, JSON.stringify(state, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+    writeFileSync(tmpPath, JSON.stringify(state, null, 2) + '\n', { encoding: 'utf8', flag: 'wx', mode: windows ? undefined : 0o600 });
     if (process.platform !== 'win32') chmodSync(tmpPath, 0o600);
-    renameSync(tmpPath, filePath);
+    // Retry the same closed file. Removing the destination first would lose the last good state.
+    for (let attempt = 0; ; attempt++) {
+      try { replace(tmpPath, filePath); break; }
+      catch (error) {
+        if (attempt >= 4 || !['EPERM', 'EBUSY', 'EACCES', 'EEXIST'].includes(error.code)) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10 * 2 ** attempt);
+      }
+    }
   } catch (error) {
     try { rmSync(tmpPath, { force: true }); } catch {}
     throw error;

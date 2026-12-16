@@ -61,7 +61,7 @@ function normalizeSpecs(args = {}) {
     return {
       displayPath: parsed.path, path: parsed.path, symbol: parsed.symbol, ...(rawBase ? { rawBase } : {}),
       startLine: sLine, endLine: eLine, maxLines: mLines, depth: dDepth,
-      globFn: dGlob !== undefined ? compileGlob(dGlob) : null, sort: dSort,
+      globFn: dGlob !== undefined ? compileGlob(process.platform === 'win32' ? dGlob.replaceAll('\\', '/') : dGlob) : null, sort: dSort,
     };
   });
 
@@ -231,7 +231,7 @@ async function loadItem(rawSpec, rootDir, version, signal, preResolved = null) {
 }
 
 function renderDirItem(data, maxBytes) {
-  const dirLabel = data.displayPath === '.' ? '.' : `${data.displayPath.replace(/\/+$/, '')}/`;
+  const dirLabel = data.displayPath === '.' ? '.' : `${data.displayPath.replace(/[\\/]+$/, '')}/`;
   const total = data.entries.length;
   if (!total) return { kind: 'dir', dirLabel, shown: 0, total: 0, depth: data.depth, truncated: data.capped, body: '(empty directory)', bytes: 17 };
   const rows = [];

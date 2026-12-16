@@ -544,7 +544,7 @@ export class DynamicWorldManager {
           () => new DynamicWorldError(ERR.WORLD_STOP_TIMEOUT, `Rollback stop for "${id}" timed out`),
         );
       } catch {
-        // Best-effort compensatory cleanup; preserve original start failure
+        try { await instance.forceStop?.(); } catch { /* preserve the original failure */ }
       }
       if (error instanceof DynamicWorldError) throw error;
       throw new DynamicWorldError(
@@ -636,6 +636,7 @@ export class DynamicWorldManager {
         () => new DynamicWorldError(ERR.WORLD_STOP_TIMEOUT, `World "${id}" stop timed out`),
       );
     } catch (error) {
+      try { await entry.instance.forceStop?.(); } catch { /* preserve the original failure */ }
       this.#metrics.stopErrors += 1;
       stopError = error instanceof Error ? error.message : String(error);
     } finally {
@@ -902,6 +903,7 @@ export class DynamicWorldManager {
 
   async dispose({ includeProtected = false } = {}) {
     this.#disposed = true;
+    await Promise.all(this.#lifecycleQueues.values());
     const ids = [...this.#mounted.keys()];
     for (const id of ids) {
       if (!includeProtected && this.isProtected(id)) {

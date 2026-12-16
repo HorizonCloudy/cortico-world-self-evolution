@@ -64,10 +64,11 @@ async function loadIgnoreMatchers(rootDir) {
   return out;
 }
 
-async function scanSkipped(rootDir, showHidden) {
+async function scanSkipped(rootDir, showHidden, signal) {
   const s = { git: 0, nodeModules: 0, hidden: 0, gitignore: false };
   let seen = 0;
   async function walk(dir, depth) {
+    signal?.throwIfAborted();
     if (seen >= SKIP_SCAN_CAP) return;
     let list;
     try { list = await readdir(dir, { withFileTypes: true }); } catch { return; }
@@ -98,6 +99,7 @@ async function collectFiles(rootPath, isDir, { globFn, maxDepth, all, showHidden
     try { list = await readdir(dir, { withFileTypes: true }); } catch { return; }
     list.sort((a, b) => a.name.localeCompare(b.name));
     for (const d of list) {
+      signal?.throwIfAborted();
       if (out.length >= MAX_COLLECT_FILES) break;
       if (d.isSymbolicLink() || (skipGit && d.name === '.git') || (skipNm && d.name === 'node_modules') || (!all && !showHidden && d.name.startsWith('.'))) continue;
       const rel = relPrefix ? `${relPrefix}/${d.name}` : d.name;
@@ -118,13 +120,19 @@ async function collectFiles(rootPath, isDir, { globFn, maxDepth, all, showHidden
 
 function spawnRg(rgBin, args, signal) {
   return new Promise((res, rej) => {
-    const out = [], err = [], child = spawn(rgBin, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-    const onAbort = () => child.kill('SIGKILL');
+    signal?.throwIfAborted();
+    const [bin, ...prefix] = Array.isArray(rgBin) ? rgBin : [rgBin];
+    const out = [], err = [], child = spawn(bin, [...prefix, ...args], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    const onAbort = () => child.kill();
     signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', c => out.push(c));
     child.stderr.on('data', c => err.push(c));
     child.on('error', e => { signal?.removeEventListener('abort', onAbort); rej(e); });
-    child.on('close', code => { signal?.removeEventListener('abort', onAbort); res({ code, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') }); });
+    child.on('close', code => {
+      signal?.removeEventListener('abort', onAbort);
+      if (signal?.aborted) return rej(signal.reason);
+      res({ code, stdout: Buffer.concat(out).toString('utf8'), stderr: Buffer.concat(err).toString('utf8') });
+    });
   });
 }
 
@@ -248,12 +256,13 @@ async function searchRg(rgBin, rootPath, isDir, opts, signal) {
 async function searchNode(rootPath, isDir, regex, opts, signal) {
   const { pattern, globFn, maxDepth, all, showHidden, context, limit, maxBytes, filesOnly, sort, withHash, skipStr } = opts;
   const files = await collectFiles(rootPath, isDir, { globFn, maxDepth, all, showHidden, sort }, signal);
+  signal?.throwIfAborted();
   const groups = [];
   let totalHits = 0, totalFiles = 0, keptHits = 0;
   for (const f of files) {
     signal?.throwIfAborted();
     if (f.size > MAX_SCAN_FILE_BYTES) continue;
-    let buf; try { buf = await readFile(f.fullPath, { signal }); } catch { continue; }
+    let buf; try { buf = await readFile(f.fullPath, { signal }); } catch { signal?.throwIfAborted(); continue; }
     if (buf.includes(0)) continue;
     const lines = indexLines(decodeTextSlice(buf).text), hitIdx = [];
     for (let i = 0; i < lines.length; i++) if (regex.test(lines[i].text)) hitIdx.push(i);
@@ -274,11 +283,12 @@ export async function workspaceSearch(args = {}, ctx = {}) {
   const signal = ctx?.signal;
   signal?.throwIfAborted();
   const {
-    path, pattern, glob, literal = false, context = 0, max, maxResults,
+    path, pattern, glob: rawGlob, literal = false, context = 0, max, maxResults,
     budget, maxChars, filesOnly = false, all = false, ignoreCase = false, includeHidden = false, sort, maxDepth,
     wait, waitMs,
   } = args;
 
+  const glob = process.platform === 'win32' && typeof rawGlob === 'string' ? rawGlob.replaceAll('\\', '/') : rawGlob;
   if (path !== undefined && (typeof path !== 'string' || !path.trim())) throw new TypeError('path must be a non-empty string');
   if (pattern !== undefined && (typeof pattern !== 'string' || !pattern)) throw new TypeError('pattern must be a non-empty string');
   if (glob !== undefined && (typeof glob !== 'string' || !glob.trim())) throw new TypeError('glob must be a non-empty string');
@@ -304,7 +314,9 @@ export async function workspaceSearch(args = {}, ctx = {}) {
   const globFn = glob !== undefined ? compileGlob(glob) : null;
   const showHidden = all || includeHidden;
   const runSearch = async ({ signal: runSignal } = {}) => {
-    const skipStr = isDir && !all ? await scanSkipped(rootPath, showHidden) : '';
+    runSignal?.throwIfAborted();
+    const skipStr = isDir && !all ? await scanSkipped(rootPath, showHidden, runSignal) : '';
+    runSignal?.throwIfAborted();
     if (pattern === undefined) {
       const files = await collectFiles(rootPath, isDir, { globFn, maxDepth, all, showHidden, sort: resolvedSort }, runSignal);
       const rows = [], cap = Math.max(128, maxBytes - 180);
@@ -320,6 +332,7 @@ export async function workspaceSearch(args = {}, ctx = {}) {
 
     const opts = { pattern, literal, ignoreCase, glob, globFn, maxDepth, all, showHidden, context, limit, maxBytes, filesOnly, sort: resolvedSort, withHash: ctx?.withHash ?? true, skipStr };
     const rgBin = await resolveRg(ctx?.rgBin);
+    runSignal?.throwIfAborted();
     if (rgBin) {
       try { return await searchRg(rgBin, rootPath, isDir, opts, runSignal); }
       catch (err) { if (err?.name === 'AbortError' || runSignal?.aborted) throw err; }

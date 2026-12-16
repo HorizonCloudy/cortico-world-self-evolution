@@ -11,6 +11,7 @@ import {
   buildChildEnv, cleanupSystemdService, inspectSystemdService,
   isSensitiveEnvKey, probeSystemdService, readLogView, runProcess,
 } from '../../src/io/proc.mjs';
+import { node, delayed } from '../commands.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -25,20 +26,23 @@ test('runProcess writes stdout+stderr directly to logPath and resolves immediate
   const logPath = join(dir, 'orphan.log');
   const pidFile = join(dir, 'bg.pid');
 
-  t.after(async () => {
-    const raw = await readFile(pidFile, 'utf8').catch(() => '');
-    const bgPid = Number(raw.trim());
-    if (bgPid > 0) { try { process.kill(bgPid, 'SIGKILL'); } catch { /* already gone */ } }
-  });
-
   const t0 = performance.now();
   const proc = await runProcess({
-    script: `sleep 30 & echo $! > "${pidFile}"; echo "main-out"; echo "main-err" >&2`,
+    ...node(`
+      const child = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'],
+        { stdio: 'inherit', windowsHide: true });
+      require('fs').writeFileSync(process.argv[1], String(child.pid));
+      child.unref();
+      console.log('main-out');
+      console.error('main-err');
+    `, pidFile),
     logPath,
     useScope: false,
   });
   const res = await proc.done;
   const elapsed = performance.now() - t0;
+  const bgPid = Number(await readFile(pidFile, 'utf8'));
+  try { process.kill(bgPid, 'SIGKILL'); } catch { /* already gone */ }
 
   assert.equal(res.code, 0);
   assert.equal(res.logLimitExceeded, false);
@@ -49,12 +53,12 @@ test('runProcess writes stdout+stderr directly to logPath and resolves immediate
   assert.equal(proc.getLogSize(), Buffer.byteLength(content));
 });
 
-test('runProcess feeds stdin verbatim to python3 - and supports systemd-run scope and fallback', async t => {
+test('runProcess feeds stdin verbatim to Node and supports systemd-run scope and fallback', async t => {
   const dir = makeTempDir(t);
-  const payload = 'import sys\nprint("LINE1:$HOME|%s|%d" % ("ok", 42))\n';
+  const payload = 'console.log("LINE1:$HOME|ok|42")\n';
 
   const fallback = await runProcess({
-    script: 'python3 -',
+    command: process.execPath, args: ['-'],
     stdin: payload,
     logPath: join(dir, 'fallback.log'),
     systemdBin: 'nonexistent-systemd-run-xyz',
@@ -132,7 +136,7 @@ test('runProcess enforces maxLogBytes hard cap by killing process tree and marki
   const logPath = join(dir, 'flood.log');
 
   const proc = await runProcess({
-    script: 'python3 -c "import sys, time\nwhile True:\n  sys.stdout.write(\'X\'*1024+\'\\n\')\n  sys.stdout.flush()\n  time.sleep(0.01)"',
+    ...node('setInterval(() => console.log("X".repeat(1024)), 20)'),
     logPath,
     maxLogBytes: 2048,
     timeoutMs: 5000,
@@ -150,7 +154,7 @@ test('runProcess supports timeoutMs, cancel(), and AbortSignal', async t => {
   const dir = makeTempDir(t);
 
   const pTimeout = await runProcess({
-    script: 'sleep 10',
+    ...delayed(10000, ''),
     logPath: join(dir, 'timeout.log'),
     timeoutMs: 80,
     useScope: false,
@@ -161,7 +165,7 @@ test('runProcess supports timeoutMs, cancel(), and AbortSignal', async t => {
 
   const ac = new AbortController();
   const pAbort = await runProcess({
-    script: 'sleep 10',
+    ...delayed(10000, ''),
     logPath: join(dir, 'abort.log'),
     signal: ac.signal,
     useScope: false,
@@ -259,11 +263,7 @@ test('systemd-run forwards only whitelisted base env and explicit env without le
 test('readLogView falls back to gb18030 when UTF-8 replacement ratio >2% and keeps clean UTF-8 untouched', async t => {
   const dir = makeTempDir(t);
   const gbkLog = join(dir, 'win-gbk.log');
-  // Encode Chinese error message in GB18030 via python3
-  const { stdout: hexOut } = await execFileAsync('python3', [
-    '-c', 'print("错误：找不到指定的文件路径，编译失败！\\n第二行：中文日志测试正常显示\\n".encode("gb18030").hex())',
-  ]);
-  await writeFile(gbkLog, Buffer.from(hexOut.trim(), 'hex'));
+  await writeFile(gbkLog, Buffer.from('b4edcef3a3bad5d2b2bbb5bdd6b8b6a8b5c4cec4bcfec2b7beb6a3acb1e0d2ebcaa7b0dca3a10ab5dab6fed0d0a3bad6d0cec4c8d5d6beb2e2cad4d5fdb3a3cfd4cabe0a', 'hex'));
 
   const view = await readLogView(gbkLog, 4096);
   assert.equal(view.encoding, 'gb18030');
@@ -361,7 +361,7 @@ test('buildChildEnv strips blacklisted credential keys on non-systemd path while
   });
 
   const proc = await runProcess({
-    script: 'python3 -c "import os; print(\'GH=\' + os.environ.get(\'GH_TOKEN\', \'STRIPPED\')); print(\'OAI=\' + os.environ.get(\'OPENAI_API_KEY\', \'STRIPPED\')); print(\'DEV=\' + os.environ.get(\'WSE_TEST_DEV_FLAG\', \'\'))"',
+    ...node('console.log("GH=" + (process.env.GH_TOKEN || "STRIPPED"), "OAI=" + process.env.OPENAI_API_KEY, "DEV=" + process.env.WSE_TEST_DEV_FLAG)'),
     env: { OPENAI_API_KEY: 'explicit-openai-ok' },
     logPath: join(dir, 'non-systemd-env.log'),
     useScope: false,
@@ -372,4 +372,65 @@ test('buildChildEnv strips blacklisted credential keys on non-systemd path while
   assert.match(out, /GH=STRIPPED/);
   assert.match(out, /OAI=explicit-openai-ok/);
   assert.match(out, /DEV=dev-ok/);
+});
+
+test('Windows shell uses hidden-friendly UTF-8 PowerShell arguments with lossless script encoding', async t => {
+  const { shellSpec, taskkillArgs } = await import('../../src/io/platform.mjs');
+  const dir = makeTempDir(t);
+  const script = '$s = "单引号\' and spaces"\r\nWrite-Output $s\n';
+  const { bin, args } = shellSpec(script, true, dir, 'win32');
+  assert.equal(bin, 'powershell.exe');
+  assert.deepEqual(args.slice(0, 4), ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass']);
+  assert.equal(args.at(-2), '-EncodedCommand');
+  const decoded = Buffer.from(args.at(-1), 'base64').toString('utf16le');
+  assert.ok(decoded.endsWith(script));
+  assert.match(decoded, /\[Console\]::OutputEncoding = \[System.Text.UTF8Encoding\]::new\(\$false\); \$OutputEncoding = \[Console\]::OutputEncoding/);
+  await writeFile(join(dir, 'pwsh.exe'), '');
+  assert.equal(shellSpec(script, true, dir, 'win32').bin, 'pwsh.exe');
+  const long = shellSpec(script.repeat(500), false, dir, 'win32');
+  assert.ok(long.fileSource.startsWith('\uFEFF[Console]'));
+  assert.ok(long.fileSource.endsWith(script.repeat(500)));
+  assert.deepEqual(taskkillArgs(4321), ['/PID', '4321', '/T', '/F']);
+  assert.deepEqual(shellSpec(script, false, '', 'darwin').args, ['-c', script]);
+});
+
+test('direct command preserves empty, quoted, multiline and Windows path arguments and stdin', async t => {
+  const args = ['', 'path with spaces', "a'b", 'a"b', '$env:HOME', 'C:\\foo\\', '第一行\n第二行'];
+  const proc = await runProcess({
+    ...node('console.log(JSON.stringify([...process.argv.slice(1),require("fs").readFileSync(0,"utf8")]))', ...args),
+    stdin: 'a\r\nb', logPath: join(makeTempDir(t), 'raw.log'), useScope: false,
+  });
+  assert.equal((await proc.done).code, 0);
+  assert.deepEqual(JSON.parse(await readFile(proc.logPath, 'utf8')), [...args, 'a\r\nb']);
+});
+
+test('cancel terminates a live child and grandchild and releases the log', async t => {
+  const proc = await runProcess({
+    ...node(`
+      const sub = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'],
+        { stdio: 'ignore', windowsHide: true });
+      console.log(sub.pid);
+    `),
+    logPath: join(makeTempDir(t), 'tree.log'), useScope: false,
+  });
+  const alive = pid => {
+    try { process.kill(pid, 0); return true; }
+    catch (err) { return err.code !== 'ESRCH'; }
+  };
+  let pid;
+  try {
+    for (let i = 0; i < 200 && !pid; i++) {
+      await sleep(20);
+      pid = Number((await readFile(proc.logPath, 'utf8')).trim());
+    }
+    assert.ok(pid > 0 && alive(pid));
+  } finally {
+    await proc.cancel();
+    await proc.done;
+  }
+  assert.equal((await proc.done).reason, 'aborted');
+  for (let i = 0; i < 100 && alive(pid); i++) await sleep(20);
+  assert.equal(alive(pid), false);
+  assert.equal(alive(proc.pid), false);
+  await rm(proc.logPath);
 });

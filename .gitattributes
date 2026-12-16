@@ -1,0 +1,6 @@
+# Generated prompt manifests and exact patch fixtures use LF on all hosts.
+*.md text eol=lf
+*.json text eol=lf
+*.mjs text eol=lf
+*.patch text eol=lf
+*.cmd text eol=crlf

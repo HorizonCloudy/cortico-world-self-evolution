@@ -3,7 +3,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rename, rm, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
+import { unifiedDiff } from './diff.mjs';
+import { privateMode, retryDelay } from './platform.mjs';
 
 const execFileAsync = promisify(execFile);
 const pathLocks = new Map();
@@ -50,7 +53,7 @@ async function writeBlobIfMissing(stateDir, hash, buf) {
   const dest = blobPath(stateDir, hash);
   await mkdir(dirname(dest), { recursive: true });
   try {
-    const h = await open(dest, 'wx', 0o600);
+    const h = await open(dest, 'wx', privateMode);
     try {
       await h.writeFile(buf);
       await h.sync();
@@ -83,7 +86,7 @@ function makeEntry(targetPath, op, prev, nextBuf) {
 async function appendJournal(stateDir, entry, { sync = true } = {}) {
   const jPath = journalPath(stateDir);
   await mkdir(dirname(jPath), { recursive: true });
-  const h = await open(jPath, 'a', 0o600);
+  const h = await open(jPath, 'a', privateMode);
   try {
     await h.writeFile(JSON.stringify(entry) + '\n', 'utf8');
     if (sync) await h.sync();
@@ -122,7 +125,7 @@ export async function atomicReplace(targetPath, bytes, { expectedStat, mode, sta
   const temp = join(dir, `.wse-${randomUUID().slice(0, 8)}.tmp`);
   const targetMode = mode !== undefined ? mode : (pre ? Number(pre.mode & 0o7777n) : 0o644);
   const renameImpl = _rename ?? rename;
-  const handle = await open(temp, 'wx', 0o600);
+  const handle = await open(temp, 'wx', privateMode);
   try {
     try {
       await handle.writeFile(buf, { signal });
@@ -142,9 +145,16 @@ export async function atomicReplace(targetPath, bytes, { expectedStat, mode, sta
       await appendJournal(stateDir, { ...entry, status: 'pending' });
     }
     try {
-      await renameImpl(temp, absPath);
+      for (let attempt = 0; ; attempt++) {
+        try { await renameImpl(temp, absPath); break; }
+        catch (error) {
+          const delay = retryDelay(error, attempt);
+          if (!delay) throw error;
+          await sleep(delay, undefined, { signal });
+          assertExpectedStat(absPath, expectedStat, await statFile(absPath));
+        }
+      }
     } catch (renameErr) {
-      await unlink(temp).catch(() => {});
       if (entry) {
         await appendJournal(stateDir, { id: entry.id, ts: new Date().toISOString(), status: 'aborted', path: entry.path }).catch(() => {});
       }
@@ -257,17 +267,10 @@ export async function restorePreimage(stateDir, targetOrId, { allowPending = fal
   });
 }
 
-function fallbackLineDiff(oldText, newText, oldLabel, newLabel) {
-  const a = oldText ? oldText.split('\n') : [];
-  const b = newText ? newText.split('\n') : [];
-  return [`--- ${oldLabel}`, `+++ ${newLabel}`, `@@ -1,${a.length} +1,${b.length} @@`,
-    ...a.map(l => `-${l}`), ...b.map(l => `+${l}`), ''].join('\n');
-}
-
 /** Diff a recorded preimage against the current on-disk file (unified diff). */
 export async function diffPreimage(stateDir, targetOrId, { allowPending = false } = {}) {
   const entry = await resolveJournalEntry(stateDir, targetOrId, { allowPending });
-  const preFile = entry.existed ? blobPath(stateDir, entry.prevHash) : '/dev/null';
+  const preFile = entry.existed ? blobPath(stateDir, entry.prevHash) : null;
   const preBuf = entry.existed ? await readFile(preFile) : Buffer.alloc(0);
   const curStat = await statFile(entry.path);
   const curBuf = curStat ? await readFile(entry.path) : Buffer.alloc(0);
@@ -277,12 +280,15 @@ export async function diffPreimage(stateDir, targetOrId, { allowPending = false 
   }
   const preLabel = `preimage/${entry.id}${entry.existed ? '' : ' (absent)'}`;
   const curLabel = `current/${basename(entry.path)}${curStat ? '' : ' (deleted)'}`;
-  try {
-    await execFileAsync('diff', ['-u', '-L', preLabel, '-L', curLabel, preFile, curStat ? entry.path : '/dev/null'], { maxBuffer: 4 * 1024 * 1024 });
-    return '';
-  } catch (err) {
-    if (err?.code === 1) return String(err.stdout ?? '');
-    if (err?.code === 'ENOENT') return fallbackLineDiff(preBuf.toString('utf8'), curBuf.toString('utf8'), preLabel, curLabel);
-    throw err;
+  if (preFile && curStat) {
+    try {
+      await execFileAsync('diff', ['-u', '-L', preLabel, '-L', curLabel, preFile, entry.path],
+        { maxBuffer: 4 * 1024 * 1024, windowsHide: true });
+      return '';
+    } catch (err) {
+      if (err.code === 1) return String(err.stdout ?? '');
+      if (err.code !== 'ENOENT') throw err;
+    }
   }
+  return unifiedDiff(preBuf.toString(), curBuf.toString(), preLabel, curLabel);
 }

@@ -53,7 +53,7 @@ export async function workspaceWrite(args = {}, ctx = {}) {
   if (overwrite !== undefined && typeof overwrite !== 'boolean') throw new TypeError('overwrite must be a boolean');
   validateVersionArg(version);
 
-  const makeExec = exec ?? executable ?? false;
+  const makeExec = process.platform !== 'win32' && (exec ?? executable ?? false);
   const mode = makeExec ? 0o755 : undefined;
 
   return withPathLock(targetPath, async () => {

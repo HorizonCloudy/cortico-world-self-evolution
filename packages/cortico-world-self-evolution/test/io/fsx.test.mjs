@@ -22,8 +22,8 @@ function makeTempDir(t) {
 }
 
 test('resolvePath expands ~, resolves relative paths, and isCriticalPath flags configs without blocking', () => {
-  assert.equal(resolvePath('/work/root', 'sub/file.mjs'), '/work/root/sub/file.mjs');
-  assert.equal(resolvePath('/work/root', '/etc/hosts'), '/etc/hosts');
+  assert.equal(resolvePath(tmpdir(), 'sub/file.mjs'), join(tmpdir(), 'sub/file.mjs'));
+  assert.equal(resolvePath(tmpdir(), homedir()), homedir());
   assert.equal(resolvePath('/work/root', '~/notes.txt'), join(homedir(), 'notes.txt'));
   assert.equal(resolvePath('/work/root', '~'), homedir());
   assert.throws(() => resolvePath('/work/root', '   '), TypeError);
@@ -65,13 +65,13 @@ test('atomicReplace detects size+mtimeNs+ino conflicts without losing original f
 
   const created = await atomicReplace(target, 'v1\n', { mode: 0o750 });
   assert.equal(await readFile(target, 'utf8'), 'v1\n');
-  assert.equal(Number((await stat(target)).mode & 0o777), 0o750);
+  if (process.platform !== 'win32') assert.equal(Number((await stat(target)).mode & 0o777), 0o750);
   const st1 = await statFile(target);
   assert.equal(created.version, statVersion(st1));
 
   await atomicReplace(target, 'v2-longer\n', { expectedStat: st1 });
   assert.equal(await readFile(target, 'utf8'), 'v2-longer\n');
-  assert.equal(Number((await stat(target)).mode & 0o777), 0o750);
+  if (process.platform !== 'win32') assert.equal(Number((await stat(target)).mode & 0o777), 0o750);
 
   await assert.rejects(atomicReplace(target, 'corrupt\n', { expectedStat: st1 }), /WORKSPACE_CONFLICT/);
   assert.equal(await readFile(target, 'utf8'), 'v2-longer\n');
@@ -281,4 +281,39 @@ test('atomicReplace writes WAL pending before rename, commits after rename, and 
   const recovered = await restorePreimage(stateDir, crashedId, { allowPending: true });
   assert.equal(recovered.action, 'restored');
   assert.equal(await readFile(file, 'utf8'), 'updated-v2\n');
+});
+
+test('wse diff works without diff on PATH, including multiple hunks, deletion and final LF changes', async t => {
+  const stateDir = makeTempDir(t);
+  const file = join(stateDir, 'two changes.txt');
+  const middle = Array.from({ length: 12 }, (_, i) => 'keep' + i).join('\n');
+  await writeFile(file, 'old\n' + middle + '\nlast');
+  const { preimage } = await atomicReplace(file, 'new\n' + middle + '\nlast\n', { stateDir });
+  const { stdout } = await execFileAsync(process.execPath, [CLI, '--state-dir', stateDir, 'diff', file],
+    { env: { ...process.env, PATH: stateDir }, windowsHide: true });
+  assert.match(stdout, /^--- preimage\/.*\n\+\+\+ current\/two changes.txt\n/);
+  assert.match(stdout, /@@ -1,4 \+1,4 @@\n-old\n\+new\n keep0/);
+  assert.match(stdout, /@@ -11,4 \+11,4 @@[\s\S]*-last\n\\ No newline at end of file\n\+last\n/);
+  await rm(file);
+  assert.match(await diffPreimage(stateDir, preimage.id), /@@ -1,14 \+0,0 @@\n-old/);
+});
+
+test('critical Windows paths normalize and atomic replacement retries transient sharing conflicts', async t => {
+  assert.ok(isCriticalPath('C:\\bot\\deployment-a\\config.json'));
+  assert.ok(isCriticalPath('D:\\providers\\demo\\.env'));
+  const dir = makeTempDir(t);
+  const path = join(dir, 'file.txt');
+  await writeFile(path, 'before');
+  const locks = ['EPERM', 'EBUSY'];
+  await atomicReplace(path, 'after', {
+    stateDir: dir, expectedStat: await statFile(path),
+    async _rename(tmp, dest) {
+      assert.equal(await readFile(dest, 'utf8'), 'before');
+      if (locks.length) throw Object.assign(Error('lock'), { code: locks.shift() });
+      const { rename } = await import('node:fs/promises');
+      await rename(tmp, dest);
+    },
+  });
+  assert.equal(await readFile(path, 'utf8'), 'after');
+  assert.equal((await readJournal(dir)).length, 1);
 });

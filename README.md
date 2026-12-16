@@ -2,11 +2,11 @@
 
 先用六个工作区工具读文件、改代码和运行命令。需要并行执行时，把任务交给独立副事件流。需要临时工具时，用一个常驻入口 `world_operator` 挂载 World，在回执里取得对应的操作示例和经验卡。
 
-运行环境为 Linux、Node.js ≥ 24 和 Cortico World API 6。仓库中的 Python 工具需要 Python ≥ 3.10。三个 npm 包均采用 MIT 许可，无第三方运行时依赖。
+三个包原生支持 Linux / macOS / Windows，使用 Node.js ≥ 24 和 Cortico World API 6。仓库中的 Python 工具需要 Python ≥ 3.10。三个 npm 包均采用 MIT 许可，无第三方运行时依赖。
 
 | 步骤 | 组件 | 安装位置与用途 |
 |---|---|---|
-| Step 1 必装 | [`cortico-world-self-evolution@3.0.3`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令和工作区图标。 |
+| Step 1 必装 | [`cortico-world-self-evolution@3.1.0`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令和工作区图标。 |
 | Step 1 可选 | [`cortico-world-peer-stream@0.2.7`](./packages/cortico-world-peer-stream/) | 副实例。接收派单、纠偏和取消指令，经 `peer_report` 回报。 |
 | Step 2 可选 | [`cortico-world-dynamic-operator@0.1.1`](./packages/cortico-world-dynamic-operator/) | 需要动态工具的实例。提供一个入口和 [6 张内置经验卡](./packages/cortico-world-dynamic-operator/experience-cards/)。 |
 | Step 2 可选 | [`experience-distiller`](./toolkit/experience-distiller/) | 仓库内的离线脚本。从本地调用统计生成脱敏报告。使用内置卡无需运行它。 |
@@ -24,7 +24,7 @@
 在主实例的 Cortico 扩展目录安装核心包。
 
 ```bash
-npm install --save-exact cortico-world-self-evolution@3.0.3
+npm install --save-exact cortico-world-self-evolution@3.1.0
 ```
 
 将以下配置合并到实例配置中。先创建工作目录和独立状态目录，按实际位置调整路径。相对路径从进程工作目录解析。
@@ -43,9 +43,9 @@ npm install --save-exact cortico-world-self-evolution@3.0.3
 }
 ```
 
-重新加载实例后，先用 `workspace_read({"paths":["."]})` 列出文件，再用 `workspace_search` 定位内容。读取目标行后，将返回的 `N:hh|` 行锚点交给 `workspace_edit`。新建文件用 `workspace_write`。写入后会对 13 种扩展名执行语法检查。
+重新加载实例后，先用 `workspace_read({"paths":["."]})` 列出文件，再用 `workspace_search` 定位内容。读取目标行后，将返回的 `N:hh|` 行锚点交给 `workspace_edit`。新建文件用 `workspace_write`。支持 13 种扩展名的语法检查，缺少对应解释器或模块时跳过。
 
-用 `workspace_run({"script":"node --version"})` 检查执行环境。`workspace_run` 和 `workspace_search` 默认等待 10 秒（10s），超时自动转后台。用 `workspace_job` 等待结果，或等完成通知。启用用户级 systemd 后，后台作业可跨重载继续运行。
+用 `workspace_run({"script":"node --version"})` 检查执行环境。`workspace_run` 和 `workspace_search` 默认等待 10 秒（10s），超时自动转后台。用 `workspace_job` 等待结果，或等完成通知。Linux / macOS 默认使用 bash，Windows 使用 PowerShell。Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。Windows / macOS 及 Linux 无 systemd 时，后台作业随宿主进程运行。搜索和持久会话始终随宿主运行。
 
 在 `workspace_run` 中运行 `wse changed --limit 10` 查看前像，使用 `wse diff <id>` 检查差异，确认后运行 `wse undo <id>` 恢复文件。
 
@@ -57,7 +57,7 @@ npm install --save-exact cortico-world-self-evolution@3.0.3
 npm install --save-exact cortico-world-peer-stream@0.2.7
 ```
 
-按 [副实例配置示例](./packages/cortico-world-peer-stream/deploy/config.worker.example.json) 设置回环监听、回调地址及两端密钥。只绑定回环地址，密钥文件权限设为 `0600`。需要读写文件的副实例也要安装工作区包。用 [工具链](./toolkit/README.md) 中的 `dispatch status all` 检查状态，再派单。部署模板包含 `allowSelfPatch: false` 权限设置。
+按 [副实例配置示例](./packages/cortico-world-peer-stream/deploy/config.worker.example.json) 设置回环监听、回调地址及两端密钥。只绑定回环地址。Linux / macOS 的密钥文件权限为 `0600`，Windows 使用目录继承的 ACL。需要读写文件的副实例也要安装工作区包。用 [工具链](./toolkit/README.md) 中的 `dispatch status all` 检查状态，再派单。部署模板包含 `allowSelfPatch: false` 权限设置。
 
 ## Step 2 · 按需挂载 World
 
@@ -89,7 +89,7 @@ node toolkit/experience-distiller/distill_experience.mjs --cache ../data/.toolca
 
 ## 源码验证与配套资料
 
-在干净的源码导出目录执行，报告写到目录外。验证脚本依次检查三包、工具链、[端到端流程](./tests/e2e-step2-equalization.test.mjs) 和全仓隐私。发布目录应排除 Git 元数据、依赖目录和临时文件。
+在各包目录用 `npm test` 测试。测试 Python 会话和派单集成需要 Python ≥ 3.10。下列全仓检查包含 Linux 工具链，请在 Linux 干净源码导出目录执行，报告写到目录外。验证脚本依次检查三包、工具链、[端到端流程](./tests/e2e-step2-equalization.test.mjs) 和全仓隐私。发布目录应排除 Git 元数据、依赖目录和临时文件。
 
 ```bash
 node scripts/verify_all.mjs --report ../audit_report.json

@@ -7,6 +7,7 @@ import test from 'node:test';
 import { JobManager } from '../../src/io/jobs.mjs';
 import { workspaceJob } from '../../src/tools/job.mjs';
 import { workspaceRun } from '../../src/tools/run.mjs';
+import { node, delayed } from '../commands.mjs';
 
 function makeCtx(t) {
   const dir = mkdtempSync(join(tmpdir(), 'wse-job-test-'));
@@ -23,7 +24,7 @@ test('workspaceJob wait + until match, timeout, tail, cancel, and list emit <=16
   await mkdir(ctx.rootDir, { recursive: true });
 
   const bg = await workspaceRun({
-    script: 'echo booting; sleep 0.08; echo "READY port=9090"; sleep 2; echo later',
+    ...node('console.log("booting"); setTimeout(() => console.log("READY port=9090"), 80); setTimeout(() => console.log("later"), 2080)'),
     wait: 0,
   }, ctx);
   const id = bg.match(/^RUN bg id=(\S+)/)[1];
@@ -66,7 +67,7 @@ test('workspaceJob supports legacy aliases (read, status, waitMs, tailLines) and
   await mkdir(ctx.rootDir, { recursive: true });
 
   const bg = await workspaceRun({
-    script: 'for i in 1 2 3 4 5; do echo "line-$i"; done; sleep 0.12; echo DONE_FLAG',
+    ...node('for (let i=1; i<=5; i++) console.log("line-"+i); setTimeout(() => console.log("DONE_FLAG"), 120)'),
     wait: 0,
   }, ctx);
   const id = bg.match(/^RUN bg id=(\S+)/)[1];
@@ -84,7 +85,7 @@ test('workspaceJob supports legacy aliases (read, status, waitMs, tailLines) and
   assert.doesNotMatch(legacyRead, /line-1/);
 
   // Legacy read + until (without wait/waitMs) defaults to 120s and matches early
-  const bg2 = await workspaceRun({ script: 'sleep 0.06; echo GATE_OPEN; sleep 0.1', wait: 0 }, ctx);
+  const bg2 = await workspaceRun({ ...node('setTimeout(() => console.log("GATE_OPEN"), 60); setTimeout(() => {}, 200)'), wait: 0 }, ctx);
   const id2 = bg2.match(/^RUN bg id=(\S+)/)[1];
   const readUntil = await workspaceJob({ action: 'read', id: id2, until: 'GATE_OPEN' }, ctx);
   assert.match(readUntil.split('\n')[0], new RegExp(`^JOB ${id2} matched /GATE_OPEN/`));
@@ -151,7 +152,7 @@ test('WSE-P2-02: workspaceJob supports session backgrounding, list with sessions
   assert.match(canSess.split('\n')[0], /^JOB python:chat cancelled \(/);
 
   // 5) Input validation & non-interactive job rejection
-  const regularBg = await workspaceRun({ script: 'sleep 0.3', wait: 0 }, ctx);
+  const regularBg = await workspaceRun({ ...delayed(3000, ''), wait: 0 }, ctx);
   const regId = regularBg.match(/^RUN bg id=(\S+)/)[1];
   await assert.rejects(workspaceJob({ action: 'input', id: regId, input: 'hi' }, ctx), /WORKSPACE_JOB_INPUT_UNAVAILABLE/);
   await assert.rejects(workspaceJob({ action: 'input', id: 'python:chat', input: 'hi' }, ctx), /WORKSPACE_JOB_NOT_FOUND/);

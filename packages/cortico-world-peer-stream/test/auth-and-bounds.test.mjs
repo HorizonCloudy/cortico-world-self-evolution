@@ -1,15 +1,17 @@
 import { describe, it, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   assertLoopbackHost,
   assertLoopbackUrl,
   extractBearerToken,
+  loadOrCreateInboundToken,
   redactSecrets,
   timingSafeTokenEqual,
 } from '../src/auth.mjs';
+import { writeStateFileAtomic } from '../src/protocol.mjs';
 import worldDef from '../src/world.mjs';
 
 const tempDirs = [];
@@ -270,4 +272,22 @@ describe('Cortico World API 6 & package manifest contract', () => {
     assert.deepEqual(cfg.selfMem.rounds, { soft: 24, hard: 30 });
     assert.ok(cfg.selfMem.remoteToken.startsWith('__REPLACE_'));
   });
+});
+
+it('atomic state replacement retries locks, preserves the previous state on failure and reuses the generated token', () => {
+  const dir = join(makeTempDir(), 'worker 数据');
+  const token = loadOrCreateInboundToken(dir);
+  const file = join(dir, 'state.json');
+  writeStateFileAtomic(file, { seq: 1 });
+  const locks = ['EPERM', 'EBUSY'];
+  writeStateFileAtomic(file, { seq: 2 }, (src, dest) => {
+    assert.equal(JSON.parse(readFileSync(dest)).seq, 1);
+    if (locks.length) throw Object.assign(Error('locked'), { code: locks.shift() });
+    renameSync(src, dest);
+  });
+  assert.throws(() => writeStateFileAtomic(file, { seq: 3 }, () => { throw Error('disk error'); }), /disk error/);
+  assert.equal(JSON.parse(readFileSync(file)).seq, 2);
+  assert.match(token, /^[a-f0-9]{64}$/);
+  assert.equal(loadOrCreateInboundToken(dir), token);
+  assert.deepEqual(readdirSync(dir).sort(), ['peer-stream.token', 'state.json']);
 });

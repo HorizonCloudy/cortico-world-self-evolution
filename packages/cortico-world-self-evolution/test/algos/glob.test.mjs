@@ -68,3 +68,14 @@ test('parsePathRange parses line ranges, tail syntax, symbols, and Windows drive
   assert.throws(() => parsePathRange('a.mjs:20-10'), TypeError);
   assert.throws(() => parsePathRange('a.mjs:-0'), TypeError);
 });
+
+test('drive colons, UNC paths and slice separators remain independent', () => {
+  const path = 'C:\\foo\\bar.js';
+  assert.deepEqual(parsePathRange(path), { path });
+  assert.deepEqual(parsePathRange(path + ':10-20'), { path, startLine: 10, endLine: 20 });
+  assert.deepEqual(parsePathRange('C:/foo/bar.js:-50'), { path: 'C:/foo/bar.js', startLine: -50 });
+  assert.deepEqual(parsePathRange(path + '#myFn'), { path, symbol: 'myFn' });
+  assert.deepEqual(parsePathRange('D:-50'), { path: 'D:-50' });
+  const unc = '\\\\server\\share\\lib.js';
+  assert.deepEqual(parsePathRange(unc + '#fn:2-'), { path: unc, symbol: 'fn', startLine: 2 });
+});

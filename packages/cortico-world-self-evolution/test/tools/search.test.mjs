@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -126,16 +126,15 @@ test('workspaceSearch backgrounds after wait, writes the full result, wakes on c
   await mkdir(root, { recursive: true });
   const slowRg = join(base, 'slow-rg.mjs');
   await writeFile(slowRg, '#!/usr/bin/env node\nawait new Promise(r => setTimeout(r, 180));\nprocess.exit(1);\n', 'utf8');
-  await chmod(slowRg, 0o755);
   const events = [];
   const jobs = new JobManager({ stateDir: join(base, 'state'), onEvent: rec => events.push(rec) });
   t.after(() => jobs.dispose({ cancelAll: true }));
 
-  const bg = await workspaceSearch({ pattern: 'slow-result', wait: 0.02 }, { rootDir: root, rgBin: slowRg, jobManager: jobs });
+  const bg = await workspaceSearch({ pattern: 'slow-result', wait: 0.02 }, { rootDir: root, rgBin: [process.execPath, slowRg], jobManager: jobs });
   assert.match(bg, /^SEARCH bg id=\S+ \(running >20ms, path=\., will auto-wake on exit\)/);
   const id = bg.match(/^SEARCH bg id=(\S+)/)[1];
   const logPath = bg.match(/^log: (.+)$/m)[1];
-  for (let i = 0; i < 30 && events.length === 0; i++) await sleep(20);
+  for (let i = 0; i < 150 && events.length === 0; i++) await sleep(20);
   assert.equal(events.length, 1);
   assert.equal(events[0].id, id);
   assert.equal(events[0].status, 'done');
@@ -145,10 +144,39 @@ test('workspaceSearch backgrounds after wait, writes the full result, wakes on c
 
   const slowerRg = join(base, 'slower-rg.mjs');
   await writeFile(slowerRg, '#!/usr/bin/env node\nawait new Promise(r => setTimeout(r, 30_000));\n', 'utf8');
-  await chmod(slowerRg, 0o755);
-  const cancelOut = await workspaceSearch({ pattern: 'cancel-me', wait: 0.01 }, { rootDir: root, rgBin: slowerRg, jobManager: jobs });
+  const cancelOut = await workspaceSearch({ pattern: 'cancel-me', wait: 0.01 }, { rootDir: root, rgBin: [process.execPath, slowerRg], jobManager: jobs });
   const cancelId = cancelOut.match(/^SEARCH bg id=(\S+)/)[1];
   const cancelled = await jobs.cancel(cancelId);
   assert.equal(cancelled.status, 'cancelled');
   assert.equal(jobs.list().find(job => job.id === cancelId).status, 'cancelled');
+});
+
+test('absolute paths with spaces and Unicode work through both search backends and anchored edits', async t => {
+  const rootDir = await makeFixture(t);
+  const path = join(rootDir, 'src', '带 空格.mjs');
+  await writeFile(path, 'function myFn() {\r\n  return 41;\r\n}\r\n');
+  const { workspaceRead } = await import('../../src/tools/read.mjs');
+  const slice = await workspaceRead({ paths: [path + ':2-2'] }, { rootDir });
+  const anchor = slice.match(/(2:\w\w)\|  return 41;/)[1];
+  for (const rgBin of [undefined, null]) {
+    const found = await workspaceSearch({ path, pattern: 'return 41' }, { rootDir, rgBin });
+    assert.ok(found.includes(anchor + '|  return 41;'));
+  }
+  await workspaceEdit({ path, edits: [{ at: anchor, new: '  return 42;' }] }, { rootDir });
+  assert.match(await workspaceRead({ paths: [path + '#myFn'] }, { rootDir }), /return 42/);
+});
+
+test('foreground search propagates cancellation through the job manager and Node fallback', async t => {
+  const rootDir = await makeFixture(t);
+  const jobManager = new JobManager({ stateDir: join(rootDir, '.state') });
+  t.after(() => jobManager.dispose({ cancelAll: true }));
+  const ctrl = new AbortController();
+  const task = workspaceSearch({ pattern: 'abort' }, {
+    rootDir, jobManager, signal: ctrl.signal, rgBin: [process.execPath, '-e', 'setTimeout(() => {}, 30000)', '--'],
+  });
+  setTimeout(() => ctrl.abort(), 70);
+  await assert.rejects(task, { name: 'AbortError' });
+  await assert.rejects(workspaceSearch({ pattern: 'abort' }, {
+    rootDir, signal: ctrl.signal, rgBin: null,
+  }), { name: 'AbortError' });
 });

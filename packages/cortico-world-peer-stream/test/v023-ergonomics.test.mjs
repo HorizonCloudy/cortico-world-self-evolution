@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { chmodSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import worldDef from '../src/world.mjs';
 import { formatCompactStatus, isDirectCliExecution } from '../src/peer-cli.mjs';
@@ -21,7 +21,7 @@ function makeTempDir() {
 function makeTokenFile(dir, name, token) {
   const p = join(dir, name);
   writeFileSync(p, `${token}\n`, { mode: 0o600 });
-  chmodSync(p, 0o600);
+  if (process.platform !== 'win32') chmodSync(p, 0o600);
   return p;
 }
 
@@ -74,8 +74,9 @@ describe('peer-stream v0.2.3 ergonomics', () => {
     const dir = makeTempDir();
     const token = 'symlink-cli-token-001';
     const tokFile = makeTokenFile(dir, 'tok.token', token);
-    const linkPath = join(dir, 'peer-cli-link.mjs');
-    symlinkSync(CLI_PATH, linkPath);
+    const link = join(dir, 'linked-src');
+    symlinkSync(dirname(CLI_PATH), link, process.platform === 'win32' ? 'junction' : 'dir');
+    const linkPath = join(link, basename(CLI_PATH));
 
     assert.equal(isDirectCliExecution(linkPath, import.meta.url), false);
     assert.equal(isDirectCliExecution(linkPath, new URL('../src/peer-cli.mjs', import.meta.url).href), true);

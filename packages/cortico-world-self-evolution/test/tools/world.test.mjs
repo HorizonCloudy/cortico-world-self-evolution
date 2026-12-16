@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync } from 'node:fs';
-import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -10,6 +10,7 @@ import { cleanupSystemdService, probeSystemdService } from '../../src/io/proc.mj
 import { describeWorkspaceTools, getWorkspaceSpecs } from '../../src/specs.mjs';
 import { workspaceSearch } from '../../src/tools/search.mjs';
 import worldDef, { createWorld } from '../../src/world.mjs';
+import { delayed } from '../commands.mjs';
 
 function makeEnv(t) {
   const base = mkdtempSync(join(tmpdir(), 'w-'));
@@ -72,10 +73,12 @@ test('ENV_PROMPT.md renders <=400c without SKILL.md instruction and parseConfig 
   const world = createWorld({ rootDir, stateDir, envDir });
   t.after(() => world.stop());
 
-  assert.deepEqual(world.envPromptVars(), { 'workspace.root': rootDir, 'workspace.syntaxHint': '' });
+  assert.deepEqual(world.envPromptVars(), { 'workspace.root': rootDir, 'workspace.shell': process.platform === 'win32' ? 'PowerShell' : 'bash', 'workspace.syntaxHint': '' });
   const rendered = world.renderEnvPrompt();
   assert.ok(rendered.length <= 400, `ENV_PROMPT too long: ${rendered.length} chars`);
   assert.ok(rendered.includes(rootDir));
+  assert.ok(rendered.includes(world.envPromptVars()['workspace.shell']));
+  assert.match(rendered, /Linux.*systemd.*useScope/);
   assert.equal(rendered.includes('{{'), false, 'no unresolved template placeholders');
   assert.equal(/SKILL\.md|skillNote/i.test(rendered), false, 'must not force reading SKILL.md');
   assert.equal(rendered.includes('stdin'), false, 'ENV_PROMPT must drop 0/5 stdin hint');
@@ -96,7 +99,7 @@ test('ENV_PROMPT.md renders <=400c without SKILL.md instruction and parseConfig 
 
   const webUi = world.webUi('zh');
   assert.equal(webUi.promptDocs[0].role, 'envPrompt');
-  assert.equal(webUi.promptDocs[0].vars.length, 2);
+  assert.equal(webUi.promptDocs[0].vars.length, 3);
   // Cortico WorldContext shape with defaults() (empty string root/stateDir) must construct cleanly
   const defWorld = worldDef.create({ cfg: defaults(), botDir: envDir, dataDir: stateDir, repoRoot: rootDir });
   t.after(() => defWorld.stop());
@@ -119,7 +122,7 @@ test('a read-only repo defaults to a usable data workspace and explicit roots st
   await world.start();
   const workspace = join(dataDir, 'workspace');
   assert.equal(world.config.rootDir, workspace);
-  const result = await world.handlers.get('workspace_run')({ script: 'echo ready > probe' });
+  const result = await world.handlers.get('workspace_run')({ command: process.execPath, args: ['-e', 'require("fs").writeFileSync("probe", "ready\\n")'] });
   assert.match(result, /^RUN exit=0/);
   assert.equal(await readFile(join(workspace, 'probe'), 'utf8'), 'ready\n');
 
@@ -203,14 +206,13 @@ test('world wires workspace_search to JobManager for soft-timeout backgrounding'
   await mkdir(envDir, { recursive: true });
   const slowRg = join(base, 'slow-rg.mjs');
   await writeFile(slowRg, '#!/usr/bin/env node\nawait new Promise(r => setTimeout(r, 140));\nprocess.exit(1);\n', 'utf8');
-  await chmod(slowRg, 0o755);
   let wired;
   const events = [];
   const world = createWorld({ rootDir, stateDir, envDir }, {
     toolImpls: {
       workspace_search: (args, ctx) => {
         wired = Boolean(ctx.jobManager);
-        return workspaceSearch({ ...args, wait: 0.02 }, { ...ctx, rgBin: slowRg });
+        return workspaceSearch({ ...args, wait: 0.02 }, { ...ctx, rgBin: [process.execPath, slowRg] });
       },
     },
   });
@@ -220,7 +222,7 @@ test('world wires workspace_search to JobManager for soft-timeout backgrounding'
   assert.equal(wired, true);
   assert.match(bg, /^SEARCH bg id=\S+ /);
   const id = bg.match(/^SEARCH bg id=(\S+)/)[1];
-  for (let i = 0; i < 30 && events.length === 0; i++) await sleep(20);
+  for (let i = 0; i < 150 && events.length === 0; i++) await sleep(20);
   assert.equal(events.length, 1);
   assert.equal(events[0].meta.jobId, id);
   assert.match(events[0].text, new RegExp(`^JOB ${id} done exit=0`));
@@ -309,7 +311,7 @@ test('world applies single-point secret redaction without false positives and fo
   // 4) start(host) suppresses duplicate pushEvent while waiter active, and pushes enriched redacted completion when unawaited
   const events = [];
   await world.start({ pushEvent: async e => events.push(e) });
-  const bgOut = await world.handlers.get('workspace_run')({ script: 'sleep 0.08; echo bg-ok', wait: 0 });
+  const bgOut = await world.handlers.get('workspace_run')({ ...delayed(80, 'bg-ok'), wait: 0 });
   assert.match(bgOut.split('\n')[0], /will auto-wake on exit/);
   const jobId = bgOut.match(/^RUN bg id=(\S+)/)[1];
   const jobDone = await world.handlers.get('workspace_job')({ action: 'wait', id: jobId, wait: 5 });
@@ -318,7 +320,7 @@ test('world applies single-point secret redaction without false positives and fo
   assert.equal(events.length, 0);
 
   const bgAutoOut = await world.handlers.get('workspace_run')({
-    script: 'sleep 0.06; echo "FAIL_DETAIL secret=ultra-secret-token-xyz99"; exit 7',
+    ...delayed(60, 'FAIL_DETAIL secret=ultra-secret-token-xyz99', 7),
     wait: 0,
   });
   const autoJobId = bgAutoOut.match(/^RUN bg id=(\S+)/)[1];

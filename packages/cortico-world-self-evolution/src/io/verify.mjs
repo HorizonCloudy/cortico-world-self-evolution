@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, rmdir, stat, unlink } from 'node:fs/promises';
 import * as nodeModule from 'node:module';
 import { basename, dirname, extname, join } from 'node:path';
+import { findPython, privateMode, windows } from './platform.mjs';
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const TIMEOUT_MS = 3000;
@@ -133,7 +134,7 @@ function execCheck(cmd, args, { stdin, signal, timeoutMs = TIMEOUT_MS } = {}) {
   });
 }
 
-function formatShellError(stderr, targetPath) {
+export function formatShellError(stderr, targetPath) {
   const m = stderr.match(/: line (\d+):\s*(.+)/);
   const fallback = stderr.replaceAll(`${targetPath}:`, '').replaceAll(targetPath, basename(targetPath));
   return compact(m ? `L${m[1]}:1 ${m[2]}` : fallback);
@@ -170,8 +171,14 @@ export async function checkSyntaxDetailed(targetPath, text, signal, { bins = {},
   }
   if (!(await acquireSlot(signal))) return skipped(checker, 'aborted');
   try {
-    const bin = bins[checker] ?? checker;
-    const args = checker === 'python3' ? ['-c', PY_CHECKS[ext], targetPath]
+    const python = checker === 'python3' && !bins.python3 ? await findPython() : null;
+    if (checker === 'python3' && !bins.python3 && !python) return skipped(checker, 'checker-unavailable');
+    const bin = bins[checker] ?? python?.bin ?? (checker === 'node' ? process.execPath : checker);
+    if (checker === 'bash' && windows && !bins.bash) {
+      const probe = await execCheck(bin, ['--version'], { signal, timeoutMs });
+      if (!probe.ok) return skipped(checker, probe.reason ?? 'checker-unavailable');
+    }
+    const args = checker === 'python3' ? [...(python?.args ?? []), '-c', PY_CHECKS[ext], targetPath]
       : [checker === 'bash' ? '-n' : '--check', targetPath];
     let res = await execCheck(bin, args, { signal, timeoutMs });
     if (ext === '.js' && res.stderr && NODE_ESM_ERR.test(res.stderr)) {
@@ -217,7 +224,7 @@ export async function precheckSyntaxDetailed(targetPath, text, signal, opts) {
   const tempPath = join(dir, `.wse-check-${randomUUID().slice(0, 8)}${ext}`);
   let cleanDirs = true;
   try {
-    const h = await open(tempPath, 'wx', 0o600);
+    const h = await open(tempPath, 'wx', privateMode);
     try { await h.writeFile(text, 'utf8'); } finally { await h.close(); }
     const result = await checkSyntaxDetailed(tempPath, text, signal, opts);
     if (result.status === 'error') {

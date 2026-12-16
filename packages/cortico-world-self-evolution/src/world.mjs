@@ -1,9 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defaults, ID, legacyConfigKeys, parseConfig } from './config.mjs';
 import { JobManager } from './io/jobs.mjs';
+import { posixShell, privateMode, windows } from './io/platform.mjs';
 import { readLogView } from './io/proc.mjs';
 import { collectEnvSecretValues, redactSecrets } from './io/redact.mjs';
 import { SessionManager } from './io/sessions.mjs';
@@ -83,7 +84,7 @@ const warnedWithoutFlag = new Set();
 async function warnMigration(stateDir, keys) {
   await mkdir(stateDir, { recursive: true }).catch(() => {});
   try {
-    await writeFile(join(stateDir, 'v3-migration-warned.flag'), '', { flag: 'wx', mode: 0o600 });
+    await writeFile(join(stateDir, 'v3-migration-warned.flag'), '', { flag: 'wx', mode: privateMode });
     if (warnedWithoutFlag.delete(stateDir)) return;
   } catch (err) {
     if (err.code === 'EEXIST' || warnedWithoutFlag.has(stateDir)) return;
@@ -96,6 +97,7 @@ async function warnMigration(stateDir, keys) {
 /** Create a lightweight World instance: startup-only config/secrets, tool handlers, single-point redaction. */
 export function createWorld(ctx = {}, deps = {}) {
   const config = parseConfig(ctx);
+  const shell = windows ? 'PowerShell' : basename(posixShell);
   const legacyKeys = legacyConfigKeys(ctx);
   const secretValues = collectEnvSecretValues({
     ...(config.envDir && { botDir: config.envDir }),
@@ -167,12 +169,12 @@ export function createWorld(ctx = {}, deps = {}) {
       if (!config.permissions.size) return null;
       const isRobin = detectRobinProvider(ctx, hostRef);
       return {
-        'workspace.root': config.rootDir,
+        'workspace.root': config.rootDir, 'workspace.shell': shell,
         'workspace.syntaxHint': isRobin ? '' : '- 写入回执若报 `syntax` 错，立即按行号修复，不要整文件重写。',
       };
     },
     renderEnvPrompt() {
-      const vars = this.envPromptVars() ?? { 'workspace.root': config.rootDir, 'workspace.syntaxHint': '' };
+      const vars = this.envPromptVars() ?? { 'workspace.root': config.rootDir, 'workspace.shell': shell, 'workspace.syntaxHint': '' };
       return renderPromptWithVars(ENV_PROMPT_TEMPLATE, vars);
     },
     tools() { return specs.map(spec => ({ ...spec, handler: handlers.get(spec.name) })); },
@@ -188,6 +190,7 @@ export function createWorld(ctx = {}, deps = {}) {
           description: zh ? '向模型说明工作区默认目录与核心操作规范。' : 'Describes default workspace root and core tool rules.',
           vars: [
             { name: 'workspace.root', description: zh ? '默认工作区根目录。' : 'Default workspace root directory.' },
+            { name: 'workspace.shell', description: zh ? '脚本解释器。' : 'Script interpreter.' },
             { name: 'workspace.syntaxHint', description: zh ? '按模型通道渲染的语法检查提示（原生非 Robin 通道省略传输损坏归因）。' : 'Provider-aware syntax check hint.' },
           ],
         }],

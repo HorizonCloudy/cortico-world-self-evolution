@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DynamicWorldManager } from '../src/manager.mjs';
-import { createSubprocessWorldFactory } from '../src/subprocess-host.mjs';
+import { createSubprocessWorldFactory, killProcessTree } from '../src/subprocess-host.mjs';
 import { createWorld } from '../src/world.mjs';
 import { ERR } from '../src/errors.mjs';
 
@@ -110,7 +110,8 @@ for (const transport of ['ipc', 'stdio']) {
       const unmounted = await mgr.unmount('fixture-api6');
       assert.equal(unmounted.unmounted, true);
       assert.equal(exits.length, 1);
-      assert.equal(exits[0].code, 0);
+      assert.equal(exits[0].killedByGroup, false);
+      if (process.platform !== 'win32') assert.equal(exits[0].code, 0);
       assert.equal(isPidAlive(res.workerPid), false);
     } finally {
       await mgr.dispose();
@@ -119,7 +120,7 @@ for (const transport of ['ipc', 'stdio']) {
   });
 }
 
-test('subprocess stop() timeout sends SIGKILL to process group (-pid) leaving zero orphan grandchildren', async () => {
+test('subprocess stop() timeout kills the worker tree leaving zero orphan grandchildren', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'dw-hung-pgid-'));
   const worldFile = join(dir, 'hung-world.mjs');
   const grandchildPidFile = join(dir, 'grandchild.pid');
@@ -185,7 +186,8 @@ test('subprocess stop() timeout sends SIGKILL to process group (-pid) leaving ze
     assert.equal(unmountRes.unmounted, true);
     assert.equal(unmountRes.stopError, undefined);
     assert.equal(exits.length, 1);
-    assert.equal(exits[0].signal, 'SIGKILL');
+    assert.equal(exits[0].killedByGroup, true);
+    if (process.platform !== 'win32') assert.equal(exits[0].signal, 'SIGKILL');
 
     // Allow kernel a brief moment to finalize process group teardown
     await new Promise((r) => setTimeout(r, 40));
@@ -283,4 +285,61 @@ Unmount immediately when finished.
     await world.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Windows taskkill uses the live root PID, with child.kill fallback on failure', async () => {
+  let fallback = 0;
+  const proc = { pid: 1234, kill() { fallback++; } };
+  for (const error of [null, Error('missing taskkill')]) {
+    await killProcessTree(proc, 'win32', (bin, args, options, cb) => {
+      assert.equal(bin, 'taskkill');
+      assert.deepEqual(args, ['/PID', '1234', '/T', '/F']);
+      assert.equal(options.windowsHide, true);
+      cb(error);
+    });
+    assert.equal(fallback, error ? 1 : 0);
+  }
+});
+
+test('dispose waits for pending mounts and reaps a grandchild even after a graceful stop', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dw-dispose-'));
+  const modulePath = join(dir, 'world.mjs');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(modulePath, `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    export default { create: () => ({
+      id: 'fixture', tools: () => [],
+      start() {
+        const sub = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore', windowsHide: true });
+        writeFileSync(new URL('./pid', import.meta.url), String(sub.pid));
+      },
+      stop() { writeFileSync(new URL('./stopped', import.meta.url), 'ok'); }
+    }) };
+  `);
+  const mgr = new DynamicWorldManager();
+  mgr.register(createSubprocessWorldFactory({ id: 'fixture', modulePath, transport: 'stdio' }));
+  await Promise.all([mgr.mount('fixture'), mgr.dispose()]);
+  assert.equal(readFileSync(join(dir, 'stopped'), 'utf8'), 'ok');
+  assert.deepEqual(mgr.listMounted(), []);
+  const pid = Number(readFileSync(join(dir, 'pid'), 'utf8'));
+  for (let i = 0; i < 50 && isPidAlive(pid); i++) await new Promise(r => setTimeout(r, 20));
+  assert.equal(isPidAlive(pid), false);
+});
+
+test('manager stop deadline shorter than worker grace still waits for process exit', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'dw-deadline-'));
+  const modulePath = join(dir, 'world.mjs');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(modulePath, `export default {create: () => ({
+    id: 'slow', tools: () => [], start() {}, stop: () => new Promise(() => {})
+  })};`);
+  const mgr = new DynamicWorldManager({ stopTimeoutMs: 50 });
+  let exit;
+  mgr.register(createSubprocessWorldFactory({ id: 'slow', modulePath, onProcessExit: e => { exit = e; } }));
+  await mgr.mount('slow');
+  const result = await mgr.unmount('slow');
+  assert.match(result.stopError, /timed out/);
+  assert.equal(exit.killedByGroup, true);
+  assert.equal(isPidAlive(exit.pid), false);
 });

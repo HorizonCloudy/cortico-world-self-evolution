@@ -18,7 +18,7 @@ function makeTempDir() {
 function makeTokenFile(dir, name, token) {
   const p = join(dir, name);
   writeFileSync(p, `${token}\n`, { mode: 0o600 });
-  chmodSync(p, 0o600);
+  if (process.platform !== 'win32') chmodSync(p, 0o600);
   return p;
 }
 

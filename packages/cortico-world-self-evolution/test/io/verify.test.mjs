@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { checkSyntax, checkSyntaxDetailed, precheckSyntax, precheckSyntaxDetailed } from '../../src/io/verify.mjs';
+import { formatShellError, checkSyntax, checkSyntaxDetailed, precheckSyntax, precheckSyntaxDetailed } from '../../src/io/verify.mjs';
 
 test('detailed checks and prechecks distinguish a pass, skipped input and a compact diagnostic', async t => {
   const root = await mkdtemp(join(tmpdir(), 'wse-detail-'));
@@ -102,7 +102,12 @@ test('checkSyntax covers 6 extensions, P2 regressions, 2MiB cap, ENOENT/timeout/
   for (const [rel, text, pat] of invalid) {
     const p = join(root, rel);
     await writeFile(p, text, 'utf8');
-    const err = await checkSyntax(p, text);
+    const result = await checkSyntaxDetailed(p, text);
+    if (rel === 'bad.sh' && result.reason === 'checker-unavailable') {
+      assert.equal(result.status, 'skipped');
+      continue;
+    }
+    const err = result.diagnostic;
     assert.equal(typeof err, 'string', `expected error for ${rel}`);
     assert.match(err, pat, `unexpected error for ${rel}: ${err}`);
     assert.doesNotMatch(err, /[\r\n]/);
@@ -110,12 +115,8 @@ test('checkSyntax covers 6 extensions, P2 regressions, 2MiB cap, ENOENT/timeout/
   }
 
   // P2 regression #2: non-standard .sh error strips absolute targetPath prefix
-  const mockBash = join(root, 'mock-bash.sh');
   const targetSh = join(root, 'custom.sh');
-  await writeFile(targetSh, 'echo ok\n', 'utf8');
-  await writeFile(mockBash, '#!/bin/sh\necho "$2: unexpected token near EOF" >&2\nexit 2\n', 'utf8');
-  await chmod(mockBash, 0o755);
-  const shErr = await checkSyntax(targetSh, 'echo ok\n', undefined, { bins: { bash: mockBash } });
+  const shErr = formatShellError(`${targetSh}: unexpected token near EOF`, targetSh);
   assert.equal(shErr, 'unexpected token near EOF');
   assert.equal(shErr.includes(root), false);
 
@@ -166,7 +167,12 @@ test('#11: checkSyntax covers .ts/.mts/.cts (stripTypeScriptTypes) and .xml/.tom
   for (const [rel, text, pat] of invalid) {
     const p = join(root, rel);
     await writeFile(p, text, 'utf8');
-    const err = await checkSyntax(p, text);
+    const result = await checkSyntaxDetailed(p, text);
+    if (['bad.yaml', 'bad.toml'].includes(rel) && result.reason === 'checker-unavailable') {
+      assert.equal(result.status, 'skipped');
+      continue;
+    }
+    const err = result.diagnostic;
     assert.equal(typeof err, 'string', `expected error for ${rel}`);
     assert.match(err, pat, `unexpected error for ${rel}: ${err}`);
     assert.doesNotMatch(err, /[\r\n]/);
@@ -193,9 +199,9 @@ test('checkSyntax accepts multi-document YAML (---) via safe_load_all and report
   const badMulti = '---\napiVersion: v1\n---\nbad: [1, 2\nother: 3\n';
   const badPath = join(root, 'bad-multi.yaml');
   await writeFile(badPath, badMulti, 'utf8');
-  const err = await checkSyntax(badPath, badMulti);
-  assert.equal(typeof err, 'string');
-  assert.match(err, /^L\d+:\d+\s+/);
+  const result = await checkSyntaxDetailed(badPath, badMulti);
+  if (result.status === 'skipped') assert.equal(result.reason, 'checker-unavailable');
+  else assert.match(result.diagnostic, /^L\d+:\d+\s+/);
 });
 
 test('precheckSyntax checks same-dir same-suffix temp files, sanitizes filenames, and leaves zero temp residue', async t => {
@@ -216,10 +222,20 @@ test('precheckSyntax checks same-dir same-suffix temp files, sanitizes filenames
   assert.match(jsonErr ?? '', /^L2:8 /);
   assert.equal(existsSync(join(root, 'new-dir')), false);
 
-  const yamlErr = await precheckSyntax(join(root, 'bad.yaml'), 'items: [1, 2\nnext: 3\n');
-  assert.match(yamlErr ?? '', /^L\d+:\d+\s+/);
+  const yamlErr = await precheckSyntaxDetailed(join(root, 'bad.yaml'), 'items: [1, 2\nnext: 3\n');
+  if (yamlErr.status === 'skipped') assert.equal(yamlErr.reason, 'checker-unavailable');
+  else assert.match(yamlErr.diagnostic, /^L\d+:\d+\s+/);
   assert.equal((await readdir(root)).some(n => n.startsWith('.wse-check-')), false);
 
   // Unsupported extensions (.env, .service) skip precheck cleanly
   assert.equal(await precheckSyntax(join(root, '.env'), 'KEY=VAL\n'), null);
+});
+
+test('missing Bash skips the check and leaves the directory empty', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'wse-no-bash-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const result = await precheckSyntaxDetailed(join(dir, 'bad.sh'), 'if then', undefined,
+    { bins: { bash: join(dir, 'no-bash') } });
+  assert.deepEqual(result, { status: 'skipped', checker: 'bash', reason: 'checker-unavailable' });
+  assert.deepEqual(await readdir(dir), []);
 });

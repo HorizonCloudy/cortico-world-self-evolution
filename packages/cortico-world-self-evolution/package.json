@@ -1,6 +1,6 @@
 {
   "name": "cortico-world-self-evolution",
-  "version": "3.0.3",
+  "version": "3.1.0",
   "license": "MIT",
   "type": "module",
   "description": "Ergonomics-first Self Evolution workspace World for Cortico (workspace_read/edit/write/search/run/job, 10s soft-timeout auto-background, persistent REPL sessions, preimage rollback CLI)",
@@ -18,7 +18,9 @@
     "node": ">=24"
   },
   "os": [
-    "linux"
+    "linux",
+    "darwin",
+    "win32"
   ],
   "keywords": [
     "cortico-world",
@@ -62,7 +64,7 @@
   "scripts": {
     "describe": "node scripts/describe.mjs",
     "prepack": "node scripts/describe.mjs --check",
-    "test": "node --test 'test/**/*.test.mjs'"
+    "test": "node --test \"test/**/*.test.mjs\""
   },
   "author": "rtmhjx (https://github.com/rtmhjx)",
   "homepage": "https://github.com/rtmhjx/cortico-world-self-evolution#readme",

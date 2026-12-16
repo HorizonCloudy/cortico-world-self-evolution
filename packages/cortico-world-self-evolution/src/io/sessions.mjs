@@ -1,30 +1,56 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { accessSync, closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
+import { closeSync, mkdirSync, openSync, statSync, writeSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { readLogTail, scanLogForRegex, validateUntilRegex, waitForLogMatch } from './jobs.mjs';
 import { buildChildEnv, buildDiagnostic, DEFAULT_MAX_LOG_BYTES, killProcessTree } from './proc.mjs';
+import { findPython, posixShell, powerShellSpec, privateMode, windows } from './platform.mjs';
+
+const defaultShell = windows ? 'powershell' : 'bash';
 const LANG_ALIASES = Object.freeze({
-  bash: 'bash', sh: 'bash', python: 'python', py: 'python', python3: 'python', node: 'node', js: 'node', nodejs: 'node',
+  bash: defaultShell, sh: defaultShell, shell: defaultShell, powershell: 'powershell', pwsh: 'powershell',
+  python: 'python', py: 'python', python3: 'python', node: 'node', js: 'node', nodejs: 'node',
 });
 
-const BASH_DRIVER = [
-  'exec 2>&1',
-  'while IFS=" " read -r -u 3 __wse_bytes __wse_sent; do',
-  '  LC_ALL=C IFS= read -r -u 3 -N "$__wse_bytes" __wse_cmd',
-  '  eval "$__wse_cmd"; __wse_rc=$?',
-  '  printf "\\n%s:%d\\n" "$__wse_sent" "$__wse_rc"',
-  '  unset __wse_bytes __wse_sent __wse_cmd __wse_rc',
-  'done',
-].join('\n');
+// A line delimiter works with macOS Bash 3 and /bin/sh (neither supports read -N).
+const BASH_DRIVER = `exec 2>&1
+while IFS= read -r __wse_sent <&3; do
+  __wse_cmd=''
+  while IFS= read -r __wse_line <&3 && [ "$__wse_line" != "$__wse_sent" ]; do
+    __wse_cmd="$__wse_cmd$__wse_line
+"
+  done
+  eval "$__wse_cmd"; __wse_rc=$?
+  printf "\\036%s:%d\\n" "$__wse_sent" "$__wse_rc"
+  unset __wse_line __wse_sent __wse_cmd __wse_rc
+done`;
+
+const PS_DRIVER = `[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+while ($null -ne ($__wse_line = [Console]::ReadLine())) {
+  $__wse_req = ConvertFrom-Json -InputObject $__wse_line
+  $__wse_rc = 0
+  $global:LASTEXITCODE = 0
+  try {
+    $__wse_ok = $true
+    $__wse_code = $__wse_req.code + [char]10 + '$__wse_ok = $?'
+    . ([ScriptBlock]::Create($__wse_code)) | Out-Default
+    if (!$__wse_ok) {
+      $__wse_rc = if ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }
+    }
+  } catch {
+    [Console]::Error.WriteLine($_.ToString())
+    $__wse_rc = 1
+  }
+  $__wse_end = [string][char]30 + [string]$__wse_req.sentinel + ':' + $__wse_rc + [char]10
+  [Console]::Out.Write($__wse_end)
+  [Console]::Error.Write($__wse_end)
+}`;
 
 const PY_DRIVER = `import json, os, sys, traceback
-os.dup2(1, 2); os.set_inheritable(3, False)
-_ctrl = os.fdopen(3, "r", encoding="utf-8", buffering=1)
 _ns = {"__name__": "__main__", "__package__": None}
-for _line in _ctrl:
+for _line in sys.stdin:
     if not _line.strip(): continue
     _req = json.loads(_line); _sent = _req["sentinel"]; _rc = 0
     try: exec(compile(_req["code"], "<session>", "exec"), _ns)
@@ -37,9 +63,9 @@ for _line in _ctrl:
     for _s in (sys.stdout, sys.stderr):
         try: _s.flush()
         except Exception: pass
-    os.write(1, f"\\n{_sent}:{_rc}\\n".encode("utf-8"))`;
+    for _fd in (1, 2): os.write(_fd, f"\\x1e{_sent}:{_rc}\\n".encode("utf-8"))`;
 
-const NODE_DRIVER = `const fs = require("node:fs"), net = require("node:net"), path = require("node:path"), rl = require("node:readline");
+const NODE_DRIVER = `const path = require("node:path");
 const { createRequire } = require("node:module"), vm = require("node:vm");
 const mkReq = () => createRequire(path.join(process.cwd(), "__wse__.js"));
 const req = Object.assign(id => mkReq()(id), { resolve: (id, o) => mkReq().resolve(id, o), cache: mkReq().cache });
@@ -48,22 +74,32 @@ ctx.global = ctx; vm.createContext(ctx);
 let curRc = null;
 const onErr = err => { console.error(err?.stack ?? String(err)); if (curRc !== null) curRc = 1; };
 process.on("uncaughtException", onErr); process.on("unhandledRejection", onErr);
-const flush = s => new Promise(r => (s.writable ? s.write("", r) : r()));
-const ctrl = new net.Socket({ fd: 3, readable: true, writable: false }); ctrl.setEncoding("utf8");
+const writeEnd = (s, end) => new Promise(r => s.write(end, r));
+async function readCommand() {
+  const chunks = [];
+  for await (const chunk of process.stdin.iterator({ destroyOnReturn: false })) {
+    const nl = chunk.indexOf(10);
+    if (nl < 0) { chunks.push(chunk); continue; }
+    if (nl + 1 < chunk.length) process.stdin.unshift(chunk.subarray(nl + 1));
+    chunks.push(chunk.subarray(0, nl));
+    return Buffer.concat(chunks).toString();
+  }
+}
 (async () => {
-  for await (const line of rl.createInterface({ input: ctrl, crlfDelay: Infinity })) {
+  let line;
+  while ((line = await readCommand()) !== undefined) {
     if (!line.trim()) continue;
     const { code, sentinel } = JSON.parse(line); curRc = 0;
     try { const r = vm.runInContext(code, ctx, { filename: "<session>" }); if (r && (typeof r === "object" || typeof r === "function") && typeof r.then === "function") await r; }
     catch (err) { console.error(err?.stack ?? String(err)); curRc = 1; }
     const rc = curRc || (Number.isInteger(process.exitCode) ? process.exitCode : 0);
     process.exitCode = undefined; curRc = null;
-    await flush(process.stderr); await flush(process.stdout);
-    fs.writeSync(1, \`\\n\${sentinel}:\${rc}\\n\`);
+    const end = "\\x1e" + sentinel + ":" + rc + "\\n";
+    await Promise.all([writeEnd(process.stdout, end), writeEnd(process.stderr, end)]);
   }
 })();`;
 
-/** Parse `session` into `{ lang, name, key }` (`bash`, `python`, `node`, or `<lang>:<name>`). */
+/** Parse `session` into `{ lang, name, key }` (`bash`, `powershell`, `python`, `node`, or `<lang>:<name>`). */
 export function parseSessionSpec(raw) {
   if (typeof raw !== 'string') throw new TypeError('session must be a string');
   const trimmed = raw.trim();
@@ -73,39 +109,30 @@ export function parseSessionSpec(raw) {
   const colon = trimmed.indexOf(':');
   if (colon < 0) {
     const alias = LANG_ALIASES[trimmed.toLowerCase()];
-    return alias ? { lang: alias, name: alias, key: alias } : { lang: 'bash', name: trimmed, key: `bash:${trimmed}` };
+    return alias ? { lang: alias, name: alias, key: alias } : { lang: defaultShell, name: trimmed, key: `${defaultShell}:${trimmed}` };
   }
   const rawLang = trimmed.slice(0, colon).toLowerCase(), lang = LANG_ALIASES[rawLang], name = trimmed.slice(colon + 1);
-  if (!lang) throw new TypeError(`Unsupported session language "${rawLang}": expected bash, python, or node`);
+  if (!lang) throw new TypeError(`Unsupported session language "${rawLang}": expected shell, powershell, python, or node`);
   if (!name || name.includes(':') || name === '.' || name === '..') throw new TypeError(`Invalid session name: ${trimmed}`);
   return { lang, name, key: `${lang}:${name}` };
 }
 
-function resolveBinFromPath(name, pathEnv, fallback) {
-  if (typeof pathEnv === 'string' && pathEnv) {
-    for (const dir of pathEnv.split(delimiter)) {
-      if (!dir) continue;
-      const candidate = join(dir, name);
-      try {
-        if (statSync(candidate).isFile()) {
-          accessSync(candidate, fsConstants.X_OK);
-          return candidate;
-        }
-      } catch { /* keep searching */ }
-    }
+async function buildSpawnSpec(lang, loginShell, env) {
+  if (lang === 'bash') {
+    const login = loginShell && posixShell.endsWith('bash');
+    return { bin: posixShell, args: [...(login ? ['-l'] : []), '-c', BASH_DRIVER] };
   }
-  return existsSync(fallback) ? fallback : name;
+  if (lang === 'powershell') return powerShellSpec(PS_DRIVER, env.PATH);
+  if (lang === 'python') {
+    const python = await findPython(env);
+    if (!python) throw new Error('Python 3 unavailable (tried python3, python, py -3)');
+    env.PYTHONIOENCODING = 'utf-8';
+    return { bin: python.bin, args: [...python.args, '-u', '-c', PY_DRIVER] };
+  }
+  return { bin: process.execPath, args: ['-e', NODE_DRIVER] };
 }
 
-function buildSpawnSpec(lang, loginShell, pathEnv) {
-  if (lang === 'bash') {
-    const bin = existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
-    return { bin, args: [...(loginShell && bin.endsWith('bash') ? ['-l'] : []), '-c', BASH_DRIVER] };
-  }
-  if (lang === 'python') return { bin: resolveBinFromPath('python3', pathEnv, '/usr/bin/python3'), args: ['-u', '-c', PY_DRIVER] };
-  return { bin: '/bin/sh', args: ['-c', 'exec 2>&1; exec "$0" "$@"', process.execPath, '-e', NODE_DRIVER] };
-}
-/** Persistent stateful REPL/Shell session manager (`bash`, `python`, `node`) using a single-nonce sentinel protocol. */
+/** Persistent stateful REPL/Shell session manager (`bash`, `powershell`, `python`, `node`) using a single-nonce sentinel protocol. */
 export class SessionManager {
   sessions = new Map();
   jobs = new Map();
@@ -125,7 +152,7 @@ export class SessionManager {
     if (cur && !cur.cancelled && (cur.alive || cur.busyCount > 0)) return cur;
     const sess = {
       key: spec.key, lang: spec.lang, child: null, pid: 0, alive: false, cancelled: false, busyCount: 0,
-      commands: 0, activeCmd: null, lastCmd: null, tail: Promise.resolve(), pendingBuf: null,
+      commands: 0, activeCmd: null, lastCmd: null, tail: Promise.resolve(),
       exited: Promise.resolve(), logPath: '', initialCwd: '', startedAt: Date.now(),
     };
     this.sessions.set(spec.key, sess);
@@ -156,26 +183,29 @@ export class SessionManager {
     if (sess.alive) return;
     if (!(await stat(cwd).catch(() => null))?.isDirectory()) throw new Error(`WORKSPACE_CWD_NOT_FOUND: ${cwd}`);
     const spawnEnv = buildChildEnv(process.env, env, this.stateDir);
-    const { bin, args } = buildSpawnSpec(sess.lang, loginShell, spawnEnv.PATH);
-    const child = spawn(bin, args, { cwd, env: spawnEnv, stdio: ['pipe', 'pipe', 'pipe', 'pipe'], detached: true, windowsHide: true });
+    const { bin, args } = await buildSpawnSpec(sess.lang, loginShell, spawnEnv);
+    if (sess.cancelled || this.closed) throw new Error('WORKSPACE_SESSIONS_CLOSED');
+    const stdio = sess.lang === 'bash' ? ['pipe', 'pipe', 'pipe', 'pipe'] : 'pipe';
+    const child = spawn(bin, args, { cwd, env: spawnEnv, stdio, detached: !windows, windowsHide: true });
     if (!child.pid) await new Promise((_, reject) => child.once('error', reject));
     child.stdin.on('error', () => {});
-    child.stdio[3].on('error', () => {});
-    Object.assign(sess, { child, pid: child.pid, alive: true, pendingBuf: null, initialCwd: cwd });
+    child.stdio[3]?.on('error', () => {});
+    Object.assign(sess, { child, pid: child.pid, alive: true, initialCwd: cwd });
     const closedP = new Promise(r => child.once('close', r));
-    child.stdout.on('data', chunk => this.#onData(sess, chunk));
-    child.stderr.on('data', chunk => this.#onData(sess, chunk));
+    child.stdout.on('data', chunk => this.#onData(sess, chunk, 'stdout'));
+    child.stderr.on('data', chunk => this.#onData(sess, chunk, 'stderr'));
     let exitedOnce = false;
     sess.exited = new Promise(resolve => {
       const finishExit = async (code, sig) => {
         if (exitedOnce) return; exitedOnce = true;
         await Promise.race([closedP, sleep(50, undefined, { ref: false }).catch(() => {})]);
+        await sess.killing;
         sess.alive = false;
         if (sess.busyCount === 0 && this.sessions.get(sess.key) === sess) this.sessions.delete(sess.key);
         for (const s of [child.stdin, child.stdout, child.stderr, child.stdio[3]]) s?.destroy();
         const active = sess.activeCmd;
         if (active?.status === 'running') {
-          if (sess.pendingBuf?.length) { this.#appendLog(sess, active, sess.pendingBuf); sess.pendingBuf = null; }
+          for (const buf of Object.values(active.buffers)) this.#appendLog(sess, active, buf);
           const stop = active.stopReason, status = active.status === 'cancelled' || stop === 'aborted' ? 'cancelled' : 'done';
           this.#finalizeCmd(sess, active, { status, code: stop ? null : (code ?? null), signal: stop ? 'SIGKILL' : (sig ?? null), reason: stop ?? (status === 'cancelled' ? 'aborted' : null) });
         }
@@ -196,26 +226,30 @@ export class SessionManager {
     if (buf.length > remain) this.#abortRunning(sess, cmd, 'log_limit_exceeded');
   }
 
-  #onData(sess, chunk) {
+  #onData(sess, chunk, stream) {
     const cmd = sess.activeCmd;
     if (!cmd || cmd.status !== 'running' || cmd.stopReason) return;
-    const data = sess.pendingBuf ? Buffer.concat([sess.pendingBuf, chunk]) : chunk;
-    sess.pendingBuf = null;
+    const pending = cmd.buffers[stream];
+    const data = pending ? Buffer.concat([pending, chunk]) : chunk;
+    delete cmd.buffers[stream];
     const needle = cmd.sentinelNeedle, idx = data.indexOf(needle);
     if (idx >= 0) {
       const nl = data.indexOf(0x0a, idx + needle.length);
       this.#appendLog(sess, cmd, data.subarray(0, idx));
-      if (nl < 0) { sess.pendingBuf = data.subarray(idx); return; }
+      if (nl < 0) { cmd.buffers[stream] = data.subarray(idx); return; }
       const rawCode = data.subarray(idx + needle.length, nl).toString('utf8').replace(/\r$/, '').trim();
       const code = /^-?\d+$/.test(rawCode) ? Number(rawCode) : 1;
+      // Both pipes must drain before the next command can own the log.
+      cmd.completed.add(stream);
+      if (sess.lang !== 'bash' && cmd.completed.size < 2) return;
       if (!cmd.stopReason && cmd.status === 'running') this.#finalizeCmd(sess, cmd, { status: 'done', code, signal: null });
       return;
     }
     let holdAt = -1;
-    for (let p = data.indexOf(0x0a, Math.max(0, data.length - needle.length + 1)); p >= 0; p = data.indexOf(0x0a, p + 1)) {
+    for (let p = data.indexOf(needle[0], Math.max(0, data.length - needle.length + 1)); p >= 0; p = data.indexOf(needle[0], p + 1)) {
       if (data.subarray(p).equals(needle.subarray(0, data.length - p))) { holdAt = p; break; }
     }
-    if (holdAt >= 0) { this.#appendLog(sess, cmd, data.subarray(0, holdAt)); sess.pendingBuf = data.subarray(holdAt); }
+    if (holdAt >= 0) { this.#appendLog(sess, cmd, data.subarray(0, holdAt)); cmd.buffers[stream] = data.subarray(holdAt); }
     else this.#appendLog(sess, cmd, data);
   }
 
@@ -225,14 +259,14 @@ export class SessionManager {
     if (reason === 'log_limit_exceeded') cmd.logLimitExceeded = true;
     if (this.sessions.get(sess.key) === sess) this.sessions.delete(sess.key);
     sess.cancelled = true;
-    killProcessTree(sess.pid).catch(() => {});
+    sess.killing ??= killProcessTree(sess.pid, { child: sess.child });
   }
 
   #finalizeCmd(sess, cmd, { status, code = null, signal = null, reason = null, diagnostic = null } = {}) {
     if (cmd.status === 'done' || cmd.status === 'cancelled') return;
     clearTimeout(cmd.timeoutTimer);
     if (cmd.logFd >= 0) { try { closeSync(cmd.logFd); } catch { /* ignore */ } cmd.logFd = -1; }
-    if (sess?.activeCmd === cmd) { sess.activeCmd = null; sess.pendingBuf = null; }
+    if (sess?.activeCmd === cmd) sess.activeCmd = null;
     Object.assign(cmd, { status, code, signal, reason, endedAt: Date.now(), logLimitExceeded: Boolean(cmd.logLimitExceeded || reason === 'log_limit_exceeded') });
     cmd.durationMs = cmd.perfStart ? Math.max(0, Math.round(performance.now() - cmd.perfStart)) : 0;
     try { cmd.logBytes = statSync(cmd.logPath).size; } catch { /* keep */ }
@@ -255,11 +289,9 @@ export class SessionManager {
     if (this.sessions.get(sess.key) === sess) this.sessions.delete(sess.key);
     if (sess.activeCmd?.status === 'running' && !sess.activeCmd.stopReason) sess.activeCmd.stopReason = reason;
     if (sess.child && sess.alive) {
-      try { sess.child.stdio[3]?.end(); } catch { /* ignore */ }
-      try { sess.child.stdin?.end(); } catch { /* ignore */ }
-      await Promise.race([sess.exited, sleep(25, undefined, { ref: false }).catch(() => {})]);
-      if (sess.alive) await killProcessTree(sess.pid).catch(() => {});
-      await Promise.race([sess.exited, sleep(150, undefined, { ref: false }).catch(() => {})]);
+      sess.killing ??= killProcessTree(sess.pid, { child: sess.child });
+      await sess.killing;
+      await sess.exited;
     }
   }
 
@@ -279,14 +311,14 @@ export class SessionManager {
     const id = `s${++this.seq}-${randomUUID().slice(0, 6)}`, sentinel = `__WSE_SENTINEL_${randomUUID().replace(/-/g, '')}__`;
     const logPath = join(this.logsDir, `${id}.log`);
     mkdirSync(this.logsDir, { recursive: true });
-    closeSync(openSync(logPath, 'w', 0o600));
+    closeSync(openSync(logPath, 'w', privateMode));
 
     let resolveDone, resolveReady, rejectReady;
     const done = new Promise(r => { resolveDone = r; });
     const ready = new Promise((res, rej) => { resolveReady = res; rejectReady = rej; });
     const cmd = {
-      id, sessionKey: spec.key, lang: spec.lang, pid: sess.pid, sentinel, sentinelNeedle: Buffer.from(`\n${sentinel}:`),
-      logPath, logFd: -1, logBytes: 0, maxLogBytes, timeoutMs, startedAt: Date.now(), perfStart: 0, endedAt: null,
+      id, sessionKey: spec.key, lang: spec.lang, pid: sess.pid, sentinel, sentinelNeedle: Buffer.from(`\x1e${sentinel}:`),
+      buffers: {}, completed: new Set(), logPath, logFd: -1, logBytes: 0, maxLogBytes, timeoutMs, startedAt: Date.now(), perfStart: 0, endedAt: null,
       durationMs: 0, status: 'queued', code: null, signal: null, reason: null, diagnostic: null, preNote: null,
       newSession: false, logLimitExceeded: false,
       backgrounded: false, waiters: new Set(), done, resolveDone, timeoutTimer: null, stopReason: null,
@@ -312,10 +344,11 @@ export class SessionManager {
       if (!cmd.newSession && hasExplicitCwd && sess.initialCwd && resolvedCwd !== sess.initialCwd) {
         cmd.preNote = `Session "${spec.key}" already running in cwd=${sess.initialCwd}; passed cwd=${resolvedCwd} was ignored`;
       }
-      Object.assign(cmd, { pid: sess.pid, logFd: openSync(logPath, 'w', 0o600), status: 'running', startedAt: Date.now(), perfStart: performance.now() });
+      Object.assign(cmd, { pid: sess.pid, logFd: openSync(logPath, 'w', privateMode), status: 'running', startedAt: Date.now(), perfStart: performance.now() });
       Object.assign(sess, { activeCmd: cmd, lastCmd: cmd, logPath });
       if (timeoutMs > 0) (cmd.timeoutTimer = setTimeout(() => this.#abortRunning(sess, cmd, 'timeout'), timeoutMs)).unref();
-      sess.child.stdio[3].write(sess.lang === 'bash' ? `${Buffer.byteLength(script, 'utf8')} ${sentinel}\n${script}` : `${JSON.stringify({ code: script, sentinel })}\n`);
+      if (sess.lang === 'bash') sess.child.stdio[3].write(`${sentinel}\n${script}\n${sentinel}\n`);
+      else sess.child.stdin.write(`${JSON.stringify({ code: script, sentinel })}\n`);
       resolveReady();
       await cmd.done;
     }).catch(() => {}).finally(() => {

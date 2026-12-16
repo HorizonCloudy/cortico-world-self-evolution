@@ -1,16 +1,17 @@
-# 自我进化 · 工具（cortico-world-self-evolution） (v3.0.3)
+# 自我进化 · 工具（cortico-world-self-evolution） (v3.1.0)
 
 > 以顺手为第一原则的 Cortico 宿主机工作区 World（`workspace_read` / `workspace_edit` / `workspace_write` / `workspace_search` / `workspace_run` / `workspace_job` + `wse` 前像回滚 CLI）。
 >
 > Ergonomics-first host workspace World for Cortico (`workspace_read` / `workspace_edit` / `workspace_write` / `workspace_search` / `workspace_run` / `workspace_job` + `wse` preimage rollback CLI).
 
-> **版本分流 / Edition Split**：原 `v2.x` **沙箱安全优先版**（含 Podman/Docker/bwrap/WSL2 OS 沙箱支线与人工 Apply Gate）已独立迁移至：
-> - npm: [`cortico-world-super-agent`](https://www.npmjs.com/package/cortico-world-super-agent)
-> - GitHub: [`rtmhjx/cortico-world-super-agent`](https://github.com/rtmhjx/cortico-world-super-agent)
+## 运行环境
 
-## ⚠️ 高危宿主权限警告 / Unbounded Host Access Warning
+原生支持 Linux / macOS / Windows，使用 Node.js ≥ 24 和 Cortico World API 6。文件和命令使用宿主账户权限。原 v2.x 沙箱版已迁至 [cortico-world-super-agent](https://github.com/rtmhjx/cortico-world-super-agent)。
 
-`cortico-world-self-evolution` v3 以 **Cortico 宿主系统账号的完整权限** 运行（`cortico.tags: ["apps", "unsafe"]`），不设路径沙箱与命令白名单。请务必在专用低权限非 `root` 账号或隔离容器/虚拟机中运行 Cortico。
+- Linux / macOS 用 bash，缺少时回退到 sh。Windows 优先用 pwsh，其次为 powershell.exe，无需 Git Bash 或 WSL。`session: "shell"` 使用当前平台的解释器，Windows 下 `bash`、`sh` 也映射到 `powershell`。
+- 普通命令可用 `command` 和 `args` 直接传参。Windows 路径可用 `C:/src/app.mjs:10-20` 或 JSON 字符串 `"C:\\src\\app.mjs#myFn"`。没有 `diff` 时，`wse diff` 使用内置 JS 实现。
+- Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。Windows / macOS 和未启用 systemd 的 Linux 上，后台作业随宿主进程运行。搜索和持久会话始终随宿主运行。
+- Python 会话需要 Python 3，依次探测 `python3`、`python`、`py -3`。语法检查缺少相应解释器或模块时跳过。`exec` 设置的可执行位仅适用于 POSIX。
 
 `cortico-world-self-evolution` 包本身零外部运行时依赖、无内置遥测、无主动外连。通过 `workspace_run` 执行的 shell 命令与当前宿主账户具有相同的网络访问权限。
 
@@ -25,17 +26,17 @@
 
 ## Highlights
 
-- **6 core workspace tools** (Node >= 24 ESM, Cortico World API 6).
+- **6 core workspace tools** (Node.js ≥ 24 ESM, Cortico World API 6).
 - **`N:hh|` line-hash anchors & `#symbol` slicing** for safe, low-token atomic edits (`workspace_read` + `workspace_edit`).
-- **10s soft-timeout auto-backgrounding** for both `workspace_run` and `workspace_search`, with `systemd-run --user` reload-surviving background jobs and completion auto-wake.
-- **Persistent stateful REPL sessions** (`bash`, `python`, `node`, or named sessions) via `workspace_run.session` + `workspace_job(action:"input")`.
+- **10s soft-timeout auto-backgrounding** for both `workspace_run` and `workspace_search`, with completion auto-wake. Linux user systemd services can survive host reloads.
+- **Persistent stateful REPL sessions** (`shell`, `powershell`, `python`, `node`, or named sessions) via `workspace_run.session` + `workspace_job(action:"input")`.
 - **Post-write syntax gate** across 13 code/config extensions and **atomic `preimage` rollback** (`wse changed` / `wse diff` / `wse undo`).
 - **Single-point `.env` secret redaction** on tool receipts and background notifications.
 
 ## Install & Configure
 
 ```bash
-npm install --save-exact cortico-world-self-evolution@3.0.3
+npm install --save-exact cortico-world-self-evolution@3.1.0
 ```
 
 ```json
@@ -43,8 +44,8 @@ npm install --save-exact cortico-world-self-evolution@3.0.3
   "worlds": {
     "workspace": {
       "enabled": true,
-      "root": "/path/to/your/workspace",
-      "stateDir": "/path/to/your/wse-state",
+      "root": "./workspace",
+      "stateDir": "./wse-state",
       "defaultWaitSec": 10,
       "useScope": true
     }

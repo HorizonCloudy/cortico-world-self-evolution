@@ -7,6 +7,7 @@ import test from 'node:test';
 import { JobManager } from '../../src/io/jobs.mjs';
 import { workspaceJob } from '../../src/tools/job.mjs';
 import { workspaceRun } from '../../src/tools/run.mjs';
+import { windows, node, delayed, rows } from '../commands.mjs';
 
 function makeCtx(t) {
   const dir = mkdtempSync(join(tmpdir(), 'wse-run-test-'));
@@ -23,20 +24,20 @@ test('workspaceRun handles sync completion, stdin, env/cwd, truncation log path,
   await mkdir(join(ctx.rootDir, 'sub'), { recursive: true });
 
   const ok = await workspaceRun({
-    script: 'python3 -',
-    stdin: 'import os\nprint("ENV=" + os.environ["MY_VAR"] + "|CWD=" + os.getcwd())\n',
+    command: process.execPath, args: ['-'],
+    stdin: 'console.log("ENV=" + process.env.MY_VAR + "|CWD=" + process.cwd())\n',
     cwd: 'sub',
     env: { MY_VAR: 'val-42' },
   }, ctx);
   const head = ok.split('\n')[0];
   assert.ok(head.length <= 160);
   assert.match(head, /^RUN exit=0 \(\d+(?:ms|s), \d+(?:\.\d+)?[BKM]+B?\)$/);
-  assert.match(ok, /ENV=val-42\|CWD=.*\/sub/);
+  assert.match(ok, /ENV=val-42\|CWD=.*[\\/]sub/);
   assert.doesNotMatch(ok, /^log: /m);
 
   // Overflow truncates output, bounds result, and provides log: path
   const big = await workspaceRun({
-    script: 'python3 -c "for i in range(150): print(f\'row-{i:03d}-{\'X\'*40}\')"',
+    ...rows('row-', 150, 40, 'X'),
     budget: 600,
   }, ctx);
   const bigHead = big.split('\n')[0];
@@ -47,7 +48,7 @@ test('workspaceRun handles sync completion, stdin, env/cwd, truncation log path,
   assert.match(await readFile(logMatch[1], 'utf8'), /row-149-/);
 
   // Failed command reports non-zero exit code
-  const fail = await workspaceRun({ script: 'echo bad-line >&2; exit 3' }, ctx);
+  const fail = await workspaceRun({ ...node('console.error("bad-line"); process.exitCode = 3') }, ctx);
   assert.match(fail.split('\n')[0], /^RUN exit=3 \(/);
   assert.match(fail, /bad-line/);
 });
@@ -58,8 +59,7 @@ test('workspaceRun backgrounds after wait seconds and honors legacy aliases (wai
 
   // command + args with special shell characters (spaces, quotes, $HOME)
   const cmdRes = await workspaceRun({
-    command: 'python3',
-    args: ['-c', 'import sys; print("|".join(sys.argv[1:]))', "a'b $HOME", 'two words'],
+    ...node('console.log(process.argv.slice(1).join("|"))', "a'b $HOME", 'two words'),
     maxOutputChars: 1024,
   }, ctx);
   assert.match(cmdRes.split('\n')[0], /^RUN exit=0 \(/);
@@ -67,7 +67,7 @@ test('workspaceRun backgrounds after wait seconds and honors legacy aliases (wai
 
   // waitMs triggers backgrounding
   const bg = await workspaceRun({
-    script: 'sleep 0.4; echo BG_DONE',
+    ...delayed(400, 'BG_DONE'),
     waitMs: 40,
   }, ctx);
   const bgHead = bg.split('\n')[0];
@@ -81,7 +81,7 @@ test('workspaceRun backgrounds after wait seconds and honors legacy aliases (wai
   assert.match(waited, /BG_DONE/);
 
   // timeoutMs kills long process
-  const timedOut = await workspaceRun({ script: 'sleep 10', timeoutMs: 80 }, ctx);
+  const timedOut = await workspaceRun({ ...delayed(10000, ''), timeoutMs: 80 }, ctx);
   assert.match(timedOut.split('\n')[0], /^RUN exit=SIGKILL \(.*timeout/);
 });
 
@@ -92,8 +92,8 @@ test('workspaceRun steps always continue on failure, ignore ignoreError:false, s
   const res = await workspaceRun({
     steps: [
       { name: 'prep', script: 'echo step-one-ok' },
-      { label: 'failing', script: 'echo boom-err >&2; exit 2', ignoreError: false },
-      { label: 'after', command: 'echo', args: ['ran-after-failure'] },
+      { label: 'failing', ...node('console.error("boom-err"); process.exitCode = 2'), ignoreError: false },
+      { label: 'after', ...node('console.log("ran-after-failure")') },
     ],
   }, ctx);
   const head = res.split('\n')[0];
@@ -108,7 +108,7 @@ test('workspaceRun steps always continue on failure, ignore ignoreError:false, s
     maxOutputChars: 700,
     steps: [
       { label: 'short', script: 'echo TINY_OK' },
-      { label: 'noisy', script: 'python3 -c "for i in range(80): print(f\'noise-{i:02d}-{\'Z\'*30}\')"' },
+      { label: 'noisy', ...rows('noise-', 80, 30, 'Z') },
     ],
   }, ctx);
   assert.match(filled.split('\n')[0], /^RUN steps 2\/2 ok \(/);
@@ -120,8 +120,8 @@ test('workspaceRun steps always continue on failure, ignore ignoreError:false, s
   const asym = await workspaceRun({
     budget: 900,
     steps: [
-      { label: 'ok-noisy', script: 'python3 -c "for i in range(90): print(f\'ok-{i:02d}-{\'A\'*30}\')"' },
-      { label: 'fail-tail', script: 'python3 -c "for i in range(40): print(f\'trace-{i:02d}-{\'B\'*20}\')\nprint(\'FATAL_ROOT_CAUSE\')" ; exit 1' },
+      { label: 'ok-noisy', ...rows('ok-', 90, 30, 'A') },
+      { label: 'fail-tail', ...rows('trace-', 40, 20, 'B', '', 'FATAL_ROOT_CAUSE', 1) },
     ],
   }, ctx);
   assert.match(asym.split('\n')[0], /^RUN steps 1\/2 ok, 1 failed \(/);
@@ -129,10 +129,10 @@ test('workspaceRun steps always continue on failure, ignore ignoreError:false, s
 
   // Steps backgrounding if a step exceeds wait (last step -> no remaining steps line; middle step -> lists unstarted remaining steps)
   const bgStep = await workspaceRun({
-    wait: 0.04,
+    wait: 0.5,
     steps: [
-      { label: 'fast', script: 'echo FAST_DONE' },
-      { label: 'slow', script: 'sleep 0.3; echo SLOW_DONE' },
+      { label: 'fast', ...node('console.log("FAST_DONE")') },
+      { label: 'slow', ...delayed(800, 'SLOW_DONE') },
     ],
   }, ctx);
   const bgStepHead = bgStep.split('\n')[0];
@@ -145,10 +145,10 @@ test('workspaceRun steps always continue on failure, ignore ignoreError:false, s
 
   const markerFile = join(ctx.rootDir, 'should-not-run.txt');
   const bgMidStep = await workspaceRun({
-    wait: 0.04,
+    wait: 0.5,
     steps: [
-      { label: 'prep', script: 'echo PREP_OK' },
-      { label: 'daemon', script: 'sleep 0.25; echo DAEMON_DONE' },
+      { label: 'prep', ...node('console.log("PREP_OK")') },
+      { label: 'daemon', ...delayed(800, 'DAEMON_DONE') },
       { label: 'verify', script: `echo VERIFY > "${markerFile}"` },
       { script: 'echo UNLABELED_FOURTH' },
     ],
@@ -181,7 +181,7 @@ test('WSE-P2-03: workspaceRun applies asymmetric 2.5KB/6KB default budgets and t
 
   // 1) Single ok command with ~4KB output -> tightened 2.5KB default budget (headRatio 0.4), truncated + log:
   const ok4k = await workspaceRun({
-    script: 'python3 -c "print(\'OK_HEAD\'); [print(f\'ok-mid-{i:03d}-{\'A\'*45}\') for i in range(75)]; print(\'OK_TAIL\')"',
+    ...rows('ok-mid-', 75, 45, 'A', 'OK_HEAD', 'OK_TAIL'),
   }, ctx);
   const okHead = ok4k.split('\n')[0];
   assert.match(okHead, /^RUN exit=0 \(.*truncated\)$/);
@@ -192,7 +192,7 @@ test('WSE-P2-03: workspaceRun applies asymmetric 2.5KB/6KB default budgets and t
 
   // 2) Single failed command with ~4KB output -> fits within 6KB default failure budget WITHOUT truncation
   const fail4k = await workspaceRun({
-    script: 'python3 -c "print(\'FAIL_HEAD\'); [print(f\'fail-mid-{i:03d}-{\'B\'*45}\') for i in range(70)]; print(\'FAIL_TAIL\')"; exit 2',
+    ...rows('fail-mid-', 70, 45, 'B', 'FAIL_HEAD', 'FAIL_TAIL', 2),
   }, ctx);
   assert.match(fail4k.split('\n')[0], /^RUN exit=2 \(/);
   assert.doesNotMatch(fail4k.split('\n')[0], /truncated/);
@@ -202,7 +202,7 @@ test('WSE-P2-03: workspaceRun applies asymmetric 2.5KB/6KB default budgets and t
 
   // 3) Single failed command with ~9KB output -> 6KB budget with 0.2 tail bias (keeps larger tail than head)
   const fail9k = await workspaceRun({
-    script: 'python3 -c "print(\'F9_HEAD\'); [print(f\'f9-{i:03d}-{\'C\'*55}\') for i in range(150)]; print(\'F9_TRACE_LAST\')"; exit 3',
+    ...rows('f9-', 150, 55, 'C', 'F9_HEAD', 'F9_TRACE_LAST', 3),
   }, ctx);
   assert.match(fail9k.split('\n')[0], /^RUN exit=3 \(.*truncated\)$/);
   assert.match(fail9k, /^log: /m);
@@ -214,7 +214,7 @@ test('WSE-P2-03: workspaceRun applies asymmetric 2.5KB/6KB default budgets and t
 
   // 4) Explicit budget overrides asymmetric default (4500 > 2560 keeps 4KB ok output untruncated)
   const explicitOk = await workspaceRun({
-    script: 'python3 -c "[print(f\'exp-{i:03d}-{\'D\'*40}\') for i in range(75)]"',
+    ...rows('exp-', 75, 40, 'D'),
     budget: 4500,
   }, ctx);
   assert.doesNotMatch(explicitOk.split('\n')[0], /truncated/);
@@ -223,10 +223,10 @@ test('WSE-P2-03: workspaceRun applies asymmetric 2.5KB/6KB default budgets and t
   // 5) Multi-step runSteps: default 10KB total hard cap, ok steps capped at ~2.5KB, fail steps compressed last with tail intact
   const stepsRes = await workspaceRun({
     steps: [
-      { label: 'ok-one', script: 'python3 -c "print(\'OK1_START\'); [print(f\'s1-{i:03d}-{\'E\'*45}\') for i in range(80)]"' },
-      { label: 'ok-two', script: 'python3 -c "print(\'OK2_START\'); [print(f\'s2-{i:03d}-{\'F\'*45}\') for i in range(80)]"' },
-      { label: 'ok-three', script: 'python3 -c "print(\'OK3_START\'); [print(f\'s3-{i:03d}-{\'G\'*45}\') for i in range(80)]"' },
-      { label: 'fail-step', script: 'python3 -c "print(\'ERR_HEAD\'); [print(f\'err-{i:03d}-{\'H\'*50}\') for i in range(130)]; print(\'ROOT_STACK_END\')"; exit 1' },
+      { label: 'ok-one', ...rows('s1-', 80, 45, 'E', 'OK1_START') },
+      { label: 'ok-two', ...rows('s2-', 80, 45, 'F', 'OK2_START') },
+      { label: 'ok-three', ...rows('s3-', 80, 45, 'G', 'OK3_START') },
+      { label: 'fail-step', ...rows('err-', 130, 50, 'H', 'ERR_HEAD', 'ROOT_STACK_END', 1) },
     ],
   }, ctx);
   assert.match(stepsRes.split('\n')[0], /^RUN steps 3\/4 ok, 1 failed \(/);
@@ -253,8 +253,8 @@ test('WSE-P2-02: workspaceRun supports persistent bash/python/node sessions with
     script: 'print(f"V={val * 6}|TAG={os.environ[\'SESS_TAG\']}|CWD={os.getcwd()}")',
   }, ctx);
   assert.match(py2.split('\n')[0], /^RUN session=python exit=0 \(/);
-  assert.match(py2, /^note: Session "python" already running in cwd=.*\/subA; passed cwd=.*\/subB was ignored$/m);
-  assert.match(py2, /V=42\|TAG=init-a\|CWD=.*\/subA/);
+  assert.match(py2, /^note: Session "python" already running in cwd=.*[\\/]subA; passed cwd=.*[\\/]subB was ignored$/m);
+  assert.match(py2, /V=42\|TAG=init-a\|CWD=.*[\\/]subA/);
 
   // 2) Asymmetric 2.5KB/6KB default budgets apply to sessions too
   const pyOkBig = await workspaceRun({
@@ -275,10 +275,10 @@ test('WSE-P2-02: workspaceRun supports persistent bash/python/node sessions with
 
   // 3) Bash session supports command+args without replacing the shell, and Node session keeps state
   const b1 = await workspaceRun({ session: 'bash:ops', command: 'echo', args: ['CMD_BASH_OK'] }, ctx);
-  assert.match(b1.split('\n')[0], /^RUN session=bash:ops\(new\) exit=0 \(/);
+  assert.match(b1.split('\n')[0], /^RUN session=(?:bash|powershell):ops\(new\) exit=0 \(/);
   assert.match(b1, /CMD_BASH_OK/);
-  const b2 = await workspaceRun({ session: 'bash:ops', script: 'export OPS_ALIVE=yes; echo $OPS_ALIVE' }, ctx);
-  assert.match(b2.split('\n')[0], /^RUN session=bash:ops exit=0 \(/);
+  const b2 = await workspaceRun({ session: 'bash:ops', script: windows ? '$env:OPS_ALIVE="yes"; echo $env:OPS_ALIVE' : 'export OPS_ALIVE=yes; echo $OPS_ALIVE' }, ctx);
+  assert.match(b2.split('\n')[0], /^RUN session=(?:bash|powershell):ops exit=0 \(/);
   assert.match(b2, /yes/);
 
   const n1 = await workspaceRun({ session: 'node:calc', script: 'const base = 100;' }, ctx);
@@ -300,14 +300,14 @@ test('wse CLI reachable in workspaceRun, 15% ok slack, session rebuild (new), an
   await mkdir(ctx.rootDir, { recursive: true });
 
   // wse CLI is on PATH and WSE_STATE_DIR points to ctx.stateDir
-  const cliRes = await workspaceRun({ script: 'which wse && wse changed' }, ctx);
+  const cliRes = await workspaceRun({ script: windows ? 'Get-Command wse; wse changed' : 'command -v wse && wse changed' }, ctx);
   assert.match(cliRes.split('\n')[0], /^RUN exit=0 \(/);
   assert.match(cliRes, /No preimage changes recorded/);
   assert.ok(cliRes.includes(ctx.stateDir), `expected stateDir ${ctx.stateDir} in wse changed output`);
 
   // ok output within 15% of 2560B default budget (~2800B) is returned untruncated
   const slackRes = await workspaceRun({
-    script: 'python3 -c "print(\'S_START\'); [print(f\'row-{i:02d}-{\'A\'*45}\') for i in range(50)]; print(\'S_END\')"',
+    ...rows('row-', 50, 45, 'A', 'S_START', 'S_END'),
   }, ctx);
   assert.doesNotMatch(slackRes.split('\n')[0], /truncated/);
   assert.doesNotMatch(slackRes, /^log: /m);
@@ -316,15 +316,15 @@ test('wse CLI reachable in workspaceRun, 15% ok slack, session rebuild (new), an
 
   // crashed/exited session marks next call (new) again
   const s1 = await workspaceRun({ session: 'bash:reborn', script: 'echo FIRST; exit 4' }, ctx);
-  assert.match(s1.split('\n')[0], /^RUN session=bash:reborn\(new\) exit=4 \(/);
+  assert.match(s1.split('\n')[0], /^RUN session=(?:bash|powershell):reborn\(new\) exit=4 \(/);
   const s2 = await workspaceRun({ session: 'bash:reborn', script: 'echo SECOND' }, ctx);
-  assert.match(s2.split('\n')[0], /^RUN session=bash:reborn\(new\) exit=0 \(/);
+  assert.match(s2.split('\n')[0], /^RUN session=(?:bash|powershell):reborn\(new\) exit=0 \(/);
   const s3 = await workspaceRun({ session: 'bash:reborn', script: 'echo THIRD' }, ctx);
-  assert.match(s3.split('\n')[0], /^RUN session=bash:reborn exit=0 \(/);
+  assert.match(s3.split('\n')[0], /^RUN session=(?:bash|powershell):reborn exit=0 \(/);
 
   // GBK output is decoded cleanly and tagged [gb18030] in status line
   const gbkRes = await workspaceRun({
-    script: 'python3 -c "import sys; sys.stdout.buffer.write(\'错误：系统找不到指定的文件。\\n\'.encode(\'gb18030\'))"',
+    ...node('process.stdout.write(Buffer.from("b4edcef3a3bacfb5cdb3d5d2b2bbb5bdd6b8b6a8b5c4cec4bcfea1a30a", "hex"))'),
   }, ctx);
   assert.match(gbkRes.split('\n')[0], /\[gb18030\]/);
   assert.match(gbkRes, /系统找不到指定的文件/);

@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { trimHeadTailBytes } from '../algos/budget.mjs';
 import { atomicReplace } from './fsx.mjs';
+import { retryDelay } from './platform.mjs';
 import {
   cleanupSystemdService, cleanupSystemdServiceSync,
   inspectSystemdService, inspectSystemdServiceSync,
@@ -236,7 +237,14 @@ function persistRecordSync(filePath, rec) {
   const temp = join(dirname(filePath), `.wse-${randomUUID().slice(0, 8)}.tmp`);
   try {
     writeFileSync(temp, JSON.stringify(rec, null, 2), { mode: 0o644 });
-    renameSync(temp, filePath);
+    for (let attempt = 0; ; attempt++) {
+      try { renameSync(temp, filePath); break; }
+      catch (error) {
+        const delay = retryDelay(error, attempt);
+        if (!delay) throw error;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+      }
+    }
   } catch (err) {
     try { unlinkSync(temp); } catch { /* ignore */ }
     throw err;
@@ -767,6 +775,7 @@ export class JobManager {
     }
 
     const id = `j${++this.seq}-${randomUUID().slice(0, 6)}`;
+    signal?.throwIfAborted();
     const outputPath = logPath ?? join(this.logsDir, `${id}.log`);
     const startedAt = Date.now();
     const controller = new AbortController();
@@ -816,8 +825,8 @@ export class JobManager {
       ac.abort();
     }
     signal?.removeEventListener('abort', onCallerAbort);
-    if (signal?.aborted && !settled) {
-      await proc.cancel('aborted');
+    if (signal?.aborted) {
+      if (!settled) await proc.cancel('aborted');
       throw signal.reason ?? new DOMException('Aborted', 'AbortError');
     }
     if (settled) {

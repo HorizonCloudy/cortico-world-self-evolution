@@ -4,11 +4,11 @@ Step 2 的可选算子桥。Cortico 只需常驻一个 `world_operator` 工具�
 
 ## 安装
 
-使用 Node.js ≥ 24 和 Cortico World API 6。在各实例的扩展目录运行对应命令。已有 Step 1 的用户可直接安装 Step 2。
+原生支持 Linux / macOS / Windows，使用 Node.js ≥ 24 和 Cortico World API 6。在各实例的扩展目录运行对应命令。已有 Step 1 的用户可直接安装 Step 2。
 
 ```bash
 # Step 1 主实例必装，提供六个工作区工具和 wse
-npm install --save-exact cortico-world-self-evolution@3.0.3
+npm install --save-exact cortico-world-self-evolution@3.1.0
 
 # Step 1 可选，仅在需要独立副事件流的副实例安装
 npm install --save-exact cortico-world-peer-stream@0.2.7
@@ -17,12 +17,13 @@ npm install --save-exact cortico-world-peer-stream@0.2.7
 npm install --save-exact cortico-world-dynamic-operator@0.1.1
 ```
 
+卸载时先调用 World 的 `stop()`，再清理进程树。Linux / macOS 使用进程组，Windows 使用 `taskkill /T /F`。配套工作区的普通后台命令在 Linux 启用用户级 systemd 后可跨重载保活。Windows / macOS 后台作业随宿主进程运行。
+
 ## 本地试用
 
-在安装了桥接包的目录运行。这个例子用内存里的示例 World 返回固定文本，验证目录、单次调用和自动卸载。
+在安装了桥接包的目录把示例保存为 `demo.mjs`，执行 `node demo.mjs`。这个例子用内存里的示例 World 返回固定文本，验证目录、单次调用和自动卸载。
 
-```bash
-node --input-type=module <<'JS'
+```js
 import { createWorld } from 'cortico-world-dynamic-operator'
 
 const world = createWorld(null, {
@@ -58,7 +59,6 @@ try {
 } finally {
   await world.stop()
 }
-JS
 ```
 
 目录中的 `hasExperienceCard` 应为 `true`，执行结果包含 `Hello`，最后 `mounted` 为空。
