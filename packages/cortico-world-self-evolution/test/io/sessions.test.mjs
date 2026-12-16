@@ -9,10 +9,14 @@ import { parseSessionSpec, SessionManager } from '../../src/io/sessions.mjs';
 import { windows } from '../commands.mjs';
 
 const shell = windows ? 'powershell' : 'bash';
-function makeTempDir(t) {
+function makeSession(t, onEvent) {
   const dir = mkdtempSync(join(tmpdir(), 'wse-sessions-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  return dir;
+  const sm = new SessionManager({ stateDir: join(dir, 'state'), onEvent });
+  t.after(async () => {
+    await sm.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
+  return { dir, sm };
 }
 
 function isPidGone(pid) {
@@ -43,13 +47,11 @@ test('parseSessionSpec normalizes aliases, named sessions, custom bash fallback,
 });
 
 test('default shell session persists env/cwd, merges stdout+stderr, isolates exit codes, and recovers from exit/crash', async t => {
-  const dir = makeTempDir(t);
+  const { dir, sm } = makeSession(t);
   const workA = join(dir, 'workA');
   const workB = join(dir, 'workB');
   await mkdir(workA, { recursive: true });
   await mkdir(workB, { recursive: true });
-  const sm = new SessionManager({ stateDir: join(dir, 'state') });
-  t.after(() => sm.dispose());
 
   const r1 = await sm.run({
     session: 'bash',
@@ -95,9 +97,7 @@ test('default shell session persists env/cwd, merges stdout+stderr, isolates exi
 });
 
 test('python session persists imports/state, catches SystemExit & tracebacks without dying, and isolates named sessions', async t => {
-  const dir = makeTempDir(t);
-  const sm = new SessionManager({ stateDir: join(dir, 'state') });
-  t.after(() => sm.dispose());
+  const { dir, sm } = makeSession(t);
 
   const r1 = await sm.run({
     session: 'python:a',
@@ -140,10 +140,8 @@ test('python session persists imports/state, catches SystemExit & tracebacks wit
 });
 
 test('node session persists bindings/require, handles sync/async/rejections, and recovers from process.exit', async t => {
-  const dir = makeTempDir(t);
+  const { dir, sm } = makeSession(t);
   await writeFile(join(dir, 'helper.cjs'), 'module.exports = { tag: "REQ_OK" };\n', 'utf8');
-  const sm = new SessionManager({ stateDir: join(dir, 'state') });
-  t.after(() => sm.dispose());
 
   const r1 = await sm.run({
     session: 'node',
@@ -191,9 +189,7 @@ test('node session persists bindings/require, handles sync/async/rejections, and
 });
 
 test('concurrent calls on the same session serialize cleanly without cross-talk', async t => {
-  const dir = makeTempDir(t);
-  const sm = new SessionManager({ stateDir: join(dir, 'state') });
-  t.after(() => sm.dispose());
+  const { dir, sm } = makeSession(t);
 
   const results = await Promise.all([
     sm.run({ session: 'python', cwd: dir, script: 'import time; time.sleep(0.06); seq = [1]; print("ONE")' }),
@@ -207,13 +203,11 @@ test('concurrent calls on the same session serialize cleanly without cross-talk'
 });
 
 test('concurrent queued rebuild marks rebuilt command newSession=true and keeps session tracked', async t => {
-  const dir = makeTempDir(t);
+  const { dir, sm } = makeSession(t);
   const dirA = join(dir, 'a');
   const dirB = join(dir, 'b');
   await mkdir(dirA, { recursive: true });
   await mkdir(dirB, { recursive: true });
-  const sm = new SessionManager({ stateDir: join(dir, 'state') });
-  t.after(() => sm.dispose());
 
   const [r1, r2, r3] = await Promise.all([
     sm.run({ session: 'bash:reborn-q', cwd: dirA, script: 'echo FIRST; exit 4', loginShell: false }),
@@ -237,10 +231,8 @@ test('concurrent queued rebuild marks rebuilt command newSession=true and keeps 
 });
 
 test('background session commands support input(), until wait, tail, timeout, maxLogBytes, cancel, and zero-residue dispose()', async t => {
-  const dir = makeTempDir(t);
   const events = [];
-  const sm = new SessionManager({ stateDir: join(dir, 'state'), onEvent: e => events.push(e) });
-  t.after(() => sm.dispose());
+  const { dir, sm } = makeSession(t, e => events.push(e));
 
   // 1) Interactive Python prompt: wait expires -> background -> input() -> waiter suppresses duplicate event
   const bg = await sm.run({
@@ -314,8 +306,7 @@ test('background session commands support input(), until wait, tail, timeout, ma
 });
 
 test('standard pipes drain both streams before a new session command, even with split UTF-8 and no final newline', async t => {
-  const sm = new SessionManager({ stateDir: makeTempDir(t) });
-  t.after(() => sm.dispose());
+  const { sm } = makeSession(t);
   for (const [session, script, next] of [
     ['node', 'process.stderr.write("错".repeat(30000)); process.stdout.write("尾")', 'console.log("next")'],
     ['python', 'import sys; sys.stderr.write("错" * 30000); sys.stdout.write("尾")', 'print("next")'],
@@ -330,9 +321,7 @@ test('standard pipes drain both streams before a new session command, even with 
 });
 
 test('PowerShell flushes formatted objects, preserves native exit codes, and accepts UTF-8 input', async t => {
-  const dir = makeTempDir(t);
-  const sm = new SessionManager({ stateDir: dir });
-  t.after(() => sm.dispose());
+  const { dir, sm } = makeSession(t);
   const run = script => sm.run({ session: 'powershell', cwd: dir, script, timeoutMs: 15000 });
   let first;
   try { first = await run('$n = 42\n[pscustomobject]@{ Answer = $n }'); }
@@ -344,7 +333,12 @@ test('PowerShell flushes formatted objects, preserves native exit codes, and acc
     return;
   }
   assert.equal(first.code, 0);
-  assert.match(await readFile(first.logPath, 'utf8'), /Answer[\s\S]*42/);
+  const output = await readFile(first.logPath, 'utf8');
+  assert.match(output, /Answer[\s\S]*42/);
+  assert.doesNotMatch(output, /CLIXML|<Objs|<PR>/);
+  const failed = await run('Write-Progress -Activity "test" -Status "working"; throw "real-error"');
+  assert.equal(failed.code, 1);
+  assert.equal((await readFile(failed.logPath, 'utf8')).trim(), 'real-error');
   const second = await run('node -e "process.exit(8)"');
   assert.equal(second.code, 8);
   assert.equal((await readFile(second.logPath, 'utf8')).trim(), '');
@@ -354,4 +348,14 @@ test('PowerShell flushes formatted objects, preserves native exit codes, and acc
   assert.equal((await sm.wait(bg.id, { until: 'READY', waitSec: 5 })).matched, true);
   assert.equal((await sm.input(bg.id, '中文', { waitSec: 5 })).code, 0);
   assert.match(await readFile(bg.logPath, 'utf8'), /中文\|42/);
+});
+
+test('dispose joins a concurrent cancellation after the session leaves the name map', async t => {
+  const { dir, sm } = makeSession(t);
+  const job = await sm.run({ session: 'node', cwd: dir, script: 'new Promise(() => {})', waitSec: 0 });
+  const cancel = sm.cancel(job.id);
+  await sm.dispose();
+  assert.equal(isPidGone(job.pid), true);
+  assert.equal((await cancel).status, 'cancelled');
+  await rm(dir, { recursive: true });
 });

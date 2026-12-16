@@ -21,7 +21,7 @@ function makeEnv(t) {
   return { base, rootDir, stateDir, envDir };
 }
 
-test('specs.mjs satisfies <=30 top-level params, 42000 read cap, and zero gateway leak flags', async () => {
+test('specs.mjs exposes 31 top-level params, 42000 read cap, and zero gateway leak flags', async () => {
   const specs = getWorkspaceSpecs();
   assert.deepEqual(
     specs.map(s => s.name),
@@ -29,8 +29,10 @@ test('specs.mjs satisfies <=30 top-level params, 42000 read cap, and zero gatewa
   );
 
   const totalTopParams = specs.reduce((sum, s) => sum + Object.keys(s.parameters.properties ?? {}).length, 0);
-  assert.ok(totalTopParams <= 30, `expected <= 30 top-level params, got ${totalTopParams}`);
-  assert.equal(totalTopParams, 30);
+  assert.equal(totalTopParams, 31);
+  const edit = specs.find(s => s.name === 'workspace_edit').parameters;
+  assert.equal(edit.properties.version.type, 'string');
+  assert.deepEqual(edit.required, ['path', 'edits']);
 
   const runSpec = specs.find(s => s.name === 'workspace_run');
   const jobSpec = specs.find(s => s.name === 'workspace_job');
@@ -410,4 +412,19 @@ test('World exposes stateful session execution, secret redaction across sessions
   await w.stop();
   await sleep(30);
   assert.throws(() => process.kill(bgPid, 0), /ESRCH/);
+});
+
+test('World protects instance config and custom host paths before write and edit', async t => {
+  const { rootDir, stateDir, envDir } = makeEnv(t);
+  const world = createWorld({ rootDir, stateDir, envDir, deploymentDir: join(rootDir, 'custom'), criticalPaths: ['extra.json'] });
+  t.after(() => world.stop());
+  for (const path of ['nested/deployments/sandbox/config.json', 'custom/config.json', 'extra.json']) {
+    const file = join(rootDir, path);
+    await mkdir(join(file, '..'), { recursive: true });
+    await writeFile(file, '{"value":1}');
+    await assert.rejects(world.handlers.get('workspace_write')({ path, text: '{"value":}' }), /WORKSPACE_SYNTAX_ERROR/);
+    await assert.rejects(world.handlers.get('workspace_edit')({ path, edits: [{ old: '1', new: '' }] }), /WORKSPACE_SYNTAX_ERROR/);
+    assert.equal(await readFile(file, 'utf8'), '{"value":1}');
+    assert.equal(existsSync(join(stateDir, 'preimage', 'journal.jsonl')), false);
+  }
 });

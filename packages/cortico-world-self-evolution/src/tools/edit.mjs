@@ -1,8 +1,8 @@
 import { readFile } from 'node:fs/promises';
 import { decodeTextSlice, indexLines } from '../algos/lines.mjs';
-import { applyEditsDetailed, editList } from '../algos/match.mjs';
-import { atomicReplace, isCriticalPath, resolvePath, statFile, statVersion, withPathLock } from '../io/fsx.mjs';
-import { checkSyntax, precheckSyntax } from '../io/verify.mjs';
+import { applyEditsDetailed, editList, hasRangeInterior } from '../algos/match.mjs';
+import { atomicReplace, checkLastRead, isCriticalPath, resolvePath, statFile, statVersion, withPathLock } from '../io/fsx.mjs';
+import { checkSyntaxDetailed, precheckSyntaxDetailed } from '../io/verify.mjs';
 
 const MAX_EDIT_BYTES = 8 * 1024 * 1024;
 
@@ -22,13 +22,28 @@ function validateVersionArg(version) {
   }
 }
 
-function shouldStrictPrecheck(targetPath, ctx) {
-  const strict = ctx?.strictCritical ?? true;
-  return Boolean(strict && isCriticalPath(targetPath));
+async function replaceChecked(targetPath, displayPath, bytes, text, ctx, options) {
+  const critical = isCriticalPath(targetPath, ctx);
+  const strict = critical && (ctx.strictCritical ?? true);
+  let check;
+  if (strict) {
+    check = await precheckSyntaxDetailed(targetPath, text, ctx.signal);
+    if (check.status !== 'ok') {
+      const reason = check.diagnostic ?? `syntax check skipped: ${check.reason}`;
+      throw new Error(`WORKSPACE_SYNTAX_ERROR: ${displayPath} (${reason}) — critical file ${options.op} aborted`);
+    }
+  }
+  const { preimage } = await atomicReplace(targetPath, bytes, { ...options, stateDir: ctx.stateDir, signal: ctx.signal });
+  check ??= await checkSyntaxDetailed(targetPath, text, ctx.signal);
+  return {
+    syntaxErr: check.diagnostic,
+    skipped: check.status === 'skipped' ? check.reason : null,
+    backup: receiptBackupLine(critical, displayPath, preimage),
+  };
 }
 
-function receiptBackupLine(targetPath, displayPath, preimage) {
-  if (isCriticalPath(targetPath)) {
+function receiptBackupLine(critical, displayPath, preimage) {
+  if (critical) {
     if (preimage?.id) {
       return `CRITICAL PATH BACKUP (${displayPath}): id=${preimage.id} — revert with \`wse undo ${preimage.id}\``;
     }
@@ -76,29 +91,15 @@ export async function workspaceWrite(args = {}, ctx = {}) {
       finalText = text;
     }
 
-    const preStrict = shouldStrictPrecheck(targetPath, ctx);
-    if (preStrict) {
-      const preErr = await precheckSyntax(targetPath, finalText, signal);
-      if (preErr) {
-        throw new Error(`WORKSPACE_SYNTAX_ERROR: ${displayPath} (${preErr}) — critical file write aborted`);
-      }
-    }
-
-    const res = await atomicReplace(targetPath, finalBytes, {
-      expectedStat: st,
-      mode,
-      stateDir: ctx?.stateDir,
-      op: append ? 'append' : 'write',
-      signal,
+    const { syntaxErr, skipped, backup } = await replaceChecked(targetPath, displayPath, finalBytes, finalText, ctx, {
+      expectedStat: st, mode, op: append ? 'append' : 'write',
     });
-
-    const syntaxErr = preStrict ? null : await checkSyntax(targetPath, finalText, signal);
     const lineCount = indexLines(finalText).length;
     const action = !st ? 'created' : (append ? 'appended' : 'replaced');
     const flags = [action, makeExec && '+x', syntaxErr && 'syntax error'].filter(Boolean).join(', ');
     const lines = [capAnchor(`WRITE ${displayPath} (${finalBytes.byteLength}B, ${lineCount} lines, ${flags})`)];
     if (syntaxErr) lines.push(`syntax: ${syntaxErr}`);
-    const backup = receiptBackupLine(targetPath, displayPath, res.preimage);
+    if (skipped) lines.push(`syntax: skipped (${skipped})`);
     if (backup) lines.push(backup);
     return lines.join('\n');
   });
@@ -133,6 +134,9 @@ export async function workspaceEdit(args = {}, ctx = {}) {
     }
 
     const rawBytes = await readFile(targetPath, { signal });
+    if (version === undefined && normalizedEdits.some(hasRangeInterior)) {
+      await checkLastRead(ctx.stateDir, targetPath, rawBytes);
+    }
     let original;
     try { ({ text: original } = decodeTextSlice(rawBytes, { strict: true })); }
     catch (err) {
@@ -148,22 +152,9 @@ export async function workspaceEdit(args = {}, ctx = {}) {
     }
 
     const outBytes = Buffer.from(edited.text, 'utf8');
-    const preStrict = shouldStrictPrecheck(targetPath, ctx);
-    if (preStrict) {
-      const preErr = await precheckSyntax(targetPath, edited.text, signal);
-      if (preErr) {
-        throw new Error(`WORKSPACE_SYNTAX_ERROR: ${displayPath} (${preErr}) — critical file edit aborted`);
-      }
-    }
-
-    const res = await atomicReplace(targetPath, outBytes, {
-      expectedStat: st,
-      stateDir: ctx?.stateDir,
-      op: 'edit',
-      signal,
+    const { syntaxErr, skipped, backup } = await replaceChecked(targetPath, displayPath, outBytes, edited.text, ctx, {
+      expectedStat: st, op: 'edit',
     });
-
-    const syntaxErr = preStrict ? null : await checkSyntax(targetPath, edited.text, signal);
     const lineCount = indexLines(edited.text).length;
     const repLabel = edited.replacements === 1 ? '1 replacement' : `${edited.replacements} replacements`;
     const relocatedCount = edited.results.filter(r => r.relocated).length;
@@ -175,7 +166,7 @@ export async function workspaceEdit(args = {}, ctx = {}) {
 
     const lines = [capAnchor(`EDIT ${displayPath} (${repLabel}, ${lineCount} lines${extras ? `, ${extras}` : ''})`)];
     if (syntaxErr) lines.push(`syntax: ${syntaxErr}`);
-    const backup = receiptBackupLine(targetPath, displayPath, res.preimage);
+    if (skipped) lines.push(`syntax: skipped (${skipped})`);
     if (backup) lines.push(backup);
     if (edited.contextPreview !== undefined) lines.push(edited.contextPreview);
     return lines.join('\n');

@@ -26,7 +26,7 @@ const TOOL_PERM = Object.freeze({
   workspace_search: 'read', workspace_run: 'execute', workspace_job: 'execute',
 });
 
-/** Single source of truth for the 6 self-evolution workspace tool schemas (30 top-level params, 0 gateway flags). */
+/** Single source of truth for the 6 self-evolution workspace tool schemas. */
 export function getWorkspaceSpecs(cfg = {}) {
   const perms = cfg.permissions instanceof Set ? cfg.permissions : new Set(PERMS);
   const waitDef = Number.isFinite(cfg.defaultWaitSec) ? cfg.defaultWaitSec : DEFAULT_WAIT_SEC;
@@ -45,6 +45,7 @@ export function getWorkspaceSpecs(cfg = {}) {
       description: 'Edit one file atomically (all edits apply or none). Each edit is either anchored: {at:"120:a3-134:9f", new} replaces those lines, {at:"88:1c+", new} inserts after line 88, new:"" deletes; or textual: {old, new} where old must occur exactly once (indent/trailing-space drift tolerated). Returns fresh tags around each change and a syntax check for code files.',
       parameters: obj({
         path: neStr,
+        version: { ...neStr, description: 'Optional version from workspace_read. Rejects a changed file.' },
         edits: { type: 'array', minItems: 1, items: obj({ at: neStr, old: neStr, new: str }, ['new']) },
       }, ['path', 'edits']),
     },

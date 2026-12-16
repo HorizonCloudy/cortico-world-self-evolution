@@ -80,8 +80,8 @@ describe('auth & loopback boundaries', () => {
   });
 
   it('rejects invalid explicit credentials without generating a replacement', async t => {
-    t.mock.property(process, 'env', {});
     const dataDir = makeTempDir();
+    t.mock.property(process, 'env', {});
     const tokenFile = join(dataDir, 'empty.token');
     writeFileSync(tokenFile, '', { mode: 0o600 });
     for (const [config, code] of [
@@ -98,8 +98,8 @@ describe('auth & loopback boundaries', () => {
   });
 
   it('creates a private token on first start and reuses it after reload', async t => {
-    t.mock.property(process, 'env', {});
     const botDir = makeTempDir();
+    t.mock.property(process, 'env', {});
     const dataDir = join(botDir, 'data');
     const tokenPath = join(dataDir, 'peer-stream.token');
     const ctx = { cfg: { ...worldDef.defaults(), enabled: true, port: 0 }, dataDir, botDir, secret: () => '' };
@@ -124,8 +124,8 @@ describe('auth & loopback boundaries', () => {
 
   it('resolves direct, secret, environment and file tokens in order before auto-generation', async t => {
     const env = {};
-    t.mock.property(process, 'env', env);
     const dataDir = makeTempDir();
+    t.mock.property(process, 'env', env);
     const tokenFile = join(dataDir, 'explicit.token');
     writeFileSync(tokenFile, 'from-file', { mode: 0o600 });
     for (const [config, envToken, expected] of [

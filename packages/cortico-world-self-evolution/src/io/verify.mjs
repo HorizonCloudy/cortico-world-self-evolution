@@ -231,7 +231,7 @@ export async function precheckSyntaxDetailed(targetPath, text, signal, opts) {
       const diagnostic = result.diagnostic.replaceAll(tempPath, targetPath).replaceAll(basename(tempPath), basename(targetPath));
       return { ...result, diagnostic };
     }
-    cleanDirs = false;
+    cleanDirs = result.status !== 'ok';
     return result;
   } finally {
     await unlink(tempPath).catch(() => {});

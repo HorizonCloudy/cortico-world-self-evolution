@@ -32,8 +32,8 @@ test('workspaceRead renders N:hh| anchors, supports withHash=false, flat ranges,
 
   const tail = await workspaceRead({ paths: ['src.mjs:-4'] }, { rootDir: root });
   assert.match(tail.split('\n')[0], /^READ src\.mjs L27-30\/30 \(/);
-  assert.ok(tail.includes('27:'));
-  assert.equal(tail.includes('26:'), false);
+  assert.match(tail, /^27:/m);
+  assert.doesNotMatch(tail, /^26:/m);
 
   const openEnd = await workspaceRead({ paths: ['src.mjs:25-'] }, { rootDir: root });
   assert.match(openEnd.split('\n')[0], /^READ src\.mjs L25-30\/30 \(/);

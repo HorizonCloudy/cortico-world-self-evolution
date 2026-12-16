@@ -359,7 +359,8 @@ export async function waitForLogMatch({ logPath, scanState, untilRe, waitSec, wa
     await new Promise((resolve, reject) => {
       wakeRef = resolve; rejectRef = reject;
       signal?.addEventListener('abort', onAbort, { once: true });
-      (timer = setTimeout(resolve, waitSec * 1000)).unref();
+      // An explicit wait must stay alive even when the background child is unreferenced.
+      timer = setTimeout(resolve, waitSec * 1000);
       if (untilRe) {
         try { (watcher = watch(logPath, { persistent: false }, () => { tryScan(); })).on('error', () => {}); } catch { /* poll handles it */ }
         (poll = setInterval(() => { tryScan(); }, POLL_MS)).unref();
@@ -756,6 +757,7 @@ export class JobManager {
     this.running.set(id, active);
     this.scanStates.set(id, {});
     await this.#persist(record);
+    if (process.platform === 'win32') proc.unref?.();
     doneTracked
       .then(() => {
         if (!active.detached && !this.closed && !outcome?.detached) {

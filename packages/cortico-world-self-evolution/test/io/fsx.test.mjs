@@ -239,48 +239,63 @@ test('atomicReplace writes WAL pending before rename, commits after rename, and 
   assert.equal(withAborted.length, 2);
   assert.equal(withAborted[1].status, 'aborted');
   await assert.rejects(restorePreimage(stateDir, withAborted[1].id), /WSE_PREIMAGE_UNCOMMITTED/);
+});
 
-  // 3) Uncommitted pending record (e.g. crash before commit) is excluded by default readJournal/undo
-  let crashedId;
-  await assert.rejects(
-    atomicReplace(file, 'crashed-v3\n', {
-      stateDir,
-      op: 'edit',
-      _rename: async (src, dst) => {
-        const { rename } = await import('node:fs/promises');
-        await rename(src, dst);
-        throw new Error('CRASH_BEFORE_COMMIT');
-      },
-    }),
-    /CRASH_BEFORE_COMMIT/,
-  );
-  // Note: catch handler appended aborted; append a raw dangling pending record to simulate hard SIGKILL crash
-  const rawBefore = await readFile(jFile, 'utf8');
-  const { appendFile } = await import('node:fs/promises');
-  crashedId = 'crash-pending-1';
-  await appendFile(jFile, JSON.stringify({
-    id: crashedId,
-    ts: new Date().toISOString(),
-    path: file,
-    op: 'edit',
-    prevHash: rOk.preimage.newHash,
-    prevSize: Buffer.byteLength('updated-v2\n'),
-    prevMode: 0o644,
-    existed: true,
-    newHash: null,
-    newSize: 0,
-    status: 'pending',
-  }) + '\n', 'utf8');
-  assert.ok(rawBefore.length > 0);
-  assert.equal((await readJournal(stateDir)).some(e => e.id === crashedId), false);
-  assert.equal((await readJournal(stateDir, { includePending: true })).find(e => e.id === crashedId)?.status, 'pending');
-  await assert.rejects(restorePreimage(stateDir, crashedId), /WSE_PREIMAGE_UNCOMMITTED/);
+test('undo preserves later edits and missing files unless explicitly forced, and force is reversible', async t => {
+  const state = makeTempDir(t);
+  for (const existing of [true, false]) {
+    const file = join(state, existing ? 'existing' : 'new');
+    if (existing) await writeFile(file, 'A');
+    const { preimage } = await atomicReplace(file, 'B', { stateDir: state });
+    const target = existing ? file : preimage.id;
+    const undo = (...args) => execFileAsync(process.execPath, [CLI, '--state-dir', state, 'undo', target, ...args]);
+    await writeFile(file, 'C');
+    await assert.rejects(undo(), err => err.code === 1 && /WORKSPACE_CONFLICT.*expected=.*actual=/.test(err.stderr));
+    assert.equal(await readFile(file, 'utf8'), 'C');
+    assert.equal((await listChanges(state, { path: file })).length, 1);
+    await rm(file);
+    await assert.rejects(restorePreimage(state, target), /WORKSPACE_CONFLICT.*actual=missing/);
+    assert.equal(existsSync(file), false);
+    await writeFile(file, 'C');
+    const { stdout } = await undo('--force');
+    if (existing) assert.equal(await readFile(file, 'utf8'), 'A');
+    else assert.equal(existsSync(file), false);
+    await restorePreimage(state, stdout.match(/undo id=([a-z0-9-]+)/)[1]);
+    assert.equal(await readFile(file, 'utf8'), 'C');
+  }
+});
 
-  // 4) Opt-in allowPending recovery restores preimage if crash occurred after rename before commit
-  await writeFile(file, 'crashed-after-rename\n', 'utf8');
-  const recovered = await restorePreimage(stateDir, crashedId, { allowPending: true });
-  assert.equal(recovered.action, 'restored');
-  assert.equal(await readFile(file, 'utf8'), 'updated-v2\n');
+test('changed and undo resolve the latest pending rename by disk evidence, never an older commit', async t => {
+  const stateDir = makeTempDir(t);
+  const file = join(stateDir, 'pending.txt');
+  await writeFile(file, 'A');
+  await atomicReplace(file, 'B', { stateDir });
+  const url = new URL('../../src/io/fsx.mjs', import.meta.url).href;
+  const crash = `
+    import { rename } from 'node:fs/promises';
+    import { atomicReplace } from ${JSON.stringify(url)};
+    await atomicReplace(process.argv[1], 'C', {
+      stateDir: process.argv[2],
+      async _rename(from, to) { await rename(from, to); process.exit(86); }
+    });
+  `;
+  await assert.rejects(execFileAsync(process.execPath, ['--input-type=module', '-e', crash, file, stateDir]), { code: 86 });
+  assert.equal(await readFile(file, 'utf8'), 'C');
+  assert.equal((await readJournal(stateDir)).length, 1);
+  const [pending] = await listChanges(stateDir, { path: file });
+  assert.equal(pending.status, 'pending');
+  const cli = (...args) => execFileAsync(process.execPath, [CLI, '--state-dir', stateDir, ...args]);
+  assert.ok((await cli('changed', '--limit', '1')).stdout.includes(pending.id + '  pending'));
+  for (const content of ['human', 'B']) {
+    await writeFile(file, content);
+    await assert.rejects(cli('undo', file, '--force'), err => err.code === 1 && /pending.*verify/.test(err.stderr));
+    await assert.rejects(restorePreimage(stateDir, pending.id, { allowPending: true }), /WSE_PREIMAGE_UNCOMMITTED/);
+    assert.equal(await readFile(file, 'utf8'), content);
+  }
+  await writeFile(file, 'C');
+  assert.ok((await cli('undo', file)).stdout.includes('verified pending ' + pending.id));
+  assert.equal(await readFile(file, 'utf8'), 'B');
+  assert.equal((await readJournal(stateDir)).length, 3);
 });
 
 test('wse diff works without diff on PATH, including multiple hunks, deletion and final LF changes', async t => {
@@ -300,6 +315,8 @@ test('wse diff works without diff on PATH, including multiple hunks, deletion an
 
 test('critical Windows paths normalize and atomic replacement retries transient sharing conflicts', async t => {
   assert.ok(isCriticalPath('C:\\bot\\deployment-a\\config.json'));
+  assert.ok(isCriticalPath('D:\\bot\\deployments\\demo\\config.json'));
+  assert.equal(isCriticalPath('D:\\bot\\deployments\\demo\\notes.json'), false);
   assert.ok(isCriticalPath('D:\\providers\\demo\\.env'));
   const dir = makeTempDir(t);
   const path = join(dir, 'file.txt');

@@ -135,6 +135,7 @@ async function buildSpawnSpec(lang, loginShell, env) {
 /** Persistent stateful REPL/Shell session manager (`bash`, `powershell`, `python`, `node`) using a single-nonce sentinel protocol. */
 export class SessionManager {
   sessions = new Map();
+  #exits = new Set();
   jobs = new Map();
   scanStates = new Map();
   seq = 0;
@@ -214,6 +215,10 @@ export class SessionManager {
       child.once('exit', (c, s) => finishExit(c, s));
       child.once('error', () => finishExit(127, null));
     });
+    // A timeout removes the session from the name map before the child closes.
+    const exited = sess.exited;
+    this.#exits.add(exited);
+    exited.then(() => this.#exits.delete(exited));
   }
 
   #appendLog(sess, cmd, buf) {
@@ -458,7 +463,7 @@ export class SessionManager {
       if (cmd.status === 'queued') this.#finalizeCmd(null, cmd, { status: 'cancelled', reason: 'aborted' });
     }
     await Promise.allSettled(list.map(s => this.#closeSession(s, 'aborted')));
-    await Promise.allSettled(list.map(s => s.tail));
+    await Promise.allSettled([...this.#exits, ...list.map(s => s.tail)]);
   }
 }
 

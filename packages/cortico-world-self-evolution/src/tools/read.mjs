@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { extname, join } from 'node:path';
 import { readByteBudget, waterFill } from '../algos/budget.mjs';
 import { compileGlob, parsePathRange } from '../algos/glob.mjs';
 import { decodeTextSlice, formatAnchoredLines, indexLines, sliceUtf8Head, utf8ByteLength } from '../algos/lines.mjs';
 import { extractOutline, findSymbolRange, formatOutline } from '../algos/outline.mjs';
-import { resolvePath, statFile, statVersion } from '../io/fsx.mjs';
+import { rememberRead, resolvePath, statFile, statVersion } from '../io/fsx.mjs';
 
 const INLINE_READ_CAP = 4 * 1024 * 1024;
 const MAX_DIR_SCAN = 2000;
@@ -105,6 +106,7 @@ function binaryErr(displayPath, size, cause) {
 }
 
 async function readLargeStreamed(absPath, displayPath, size, spec, signal) {
+  const digest = createHash('sha256');
   const handle = await open(absPath, 'r');
   try {
     const probe = Buffer.allocUnsafe(Math.min(size, CHUNK_BYTES));
@@ -135,6 +137,7 @@ async function readLargeStreamed(absPath, displayPath, size, spec, signal) {
       const { bytesRead } = await handle.read(buf, 0, buf.length, pos);
       if (!bytesRead) break;
       const sub = buf.subarray(0, bytesRead);
+      digest.update(sub);
       let start = 0;
       for (let i = 0; i < bytesRead; i++) if (sub[i] === 0x0A) { if (i > start) acc.push(Buffer.from(sub.subarray(start, i))); flush(); start = i + 1; }
       if (start < bytesRead) acc.push(Buffer.from(sub.subarray(start, bytesRead)));
@@ -147,7 +150,7 @@ async function readLargeStreamed(absPath, displayPath, size, spec, signal) {
     const reqStart = chosen.length ? chosen[0].lineNo : (tailCount ? Math.max(1, totalLines - tailCount + 1) : sLine);
     const reqEnd = chosen.length ? Math.min(eLine, chosen[chosen.length - 1].lineNo) : reqStart - 1;
     return {
-      kind: 'file', displayPath, ext: extname(absPath), text: null, streamedLines: chosen, totalLines, reqStart, reqEnd,
+      kind: 'file', digest: digest.digest('hex'), displayPath, ext: extname(absPath), text: null, streamedLines: chosen, totalLines, reqStart, reqEnd,
       hasExplicitRange: spec.startLine !== undefined || spec.endLine !== undefined || spec.maxLines !== undefined, invalidUtf8, symInfo: null,
     };
   } finally { await handle.close(); }
@@ -180,7 +183,7 @@ async function resolveSpecTarget(spec, rootDir) {
   return { spec, absPath, st: await statFile(absPath) };
 }
 
-async function loadItem(rawSpec, rootDir, version, signal, preResolved = null) {
+async function loadItem(rawSpec, rootDir, version, signal, stateDir, preResolved = null) {
   if (rawSpec.error) return { kind: 'error', displayPath: rawSpec.displayPath, error: rawSpec.error };
   const { spec, absPath, st } = preResolved ?? await resolveSpecTarget(rawSpec, rootDir);
   if (!st) throw new Error(`WORKSPACE_NOT_FOUND: ${spec.displayPath}`);
@@ -195,7 +198,11 @@ async function loadItem(rawSpec, rootDir, version, signal, preResolved = null) {
   }
 
   const size = Number(st.size);
-  if (size > INLINE_READ_CAP && !spec.symbol) return readLargeStreamed(absPath, spec.displayPath, size, spec, signal);
+  if (size > INLINE_READ_CAP && !spec.symbol) {
+    const data = await readLargeStreamed(absPath, spec.displayPath, size, spec, signal);
+    await rememberRead(stateDir, absPath, data.digest);
+    return { ...data, version: statVersion(st) };
+  }
   const buf = await readFile(absPath, { signal });
   let decoded;
   try { decoded = decodeTextSlice(buf); }
@@ -224,8 +231,9 @@ async function loadItem(rawSpec, rootDir, version, signal, preResolved = null) {
   else if (symInfo && spec.startLine !== undefined) reqEnd = reqStart;
   if (spec.maxLines !== undefined) reqEnd = Math.min(reqEnd, reqStart + spec.maxLines - 1);
 
+  await rememberRead(stateDir, absPath, createHash('sha256').update(buf).digest('hex'));
   return {
-    kind: 'file', displayPath: spec.displayPath, ext, text: decoded.text, lines, totalLines,
+    kind: 'file', version: statVersion(st), displayPath: spec.displayPath, ext, text: decoded.text, lines, totalLines,
     reqStart, reqEnd, hasExplicitRange, invalidUtf8: decoded.invalidUtf8, symInfo,
   };
 }
@@ -305,17 +313,18 @@ export async function workspaceRead(args = {}, ctx = {}) {
       effSpec.startLine !== undefined || effSpec.endLine !== undefined || effSpec.maxLines !== undefined || effSpec.symbol !== undefined
     );
     const effBudget = readByteBudget({ pathCount: 1, explicitRange: effExplicitRange, requestedMaxBytes: reqBudget });
-    const data = await loadItem(effSpec, rootDir, version, signal, resolved);
+    const data = await loadItem(effSpec, rootDir, version, signal, ctx.stateDir, resolved);
     if (data.kind === 'dir') {
       const r = renderDirItem(data, effBudget);
       return `${capAnchor(`READ ${r.dirLabel} (${r.shown}${r.truncated ? `/${r.total}` : ''} entries${r.depth > 1 ? `, depth=${r.depth}` : ''}${r.truncated ? ', truncated' : ''})`)}\n${r.body}`;
     }
     const r = renderFileItem(data, effBudget, withHash);
-    return `${capAnchor(`READ ${data.displayPath}${r.symTag} ${r.detail}`)}\n${r.body}`;
+    const suffix = ` version=${data.version}`;
+    return `${capAnchor(`READ ${data.displayPath}${r.symTag} ${r.detail}`, 160 - suffix.length)}${suffix}\n${r.body}`;
   }
 
   const loaded = await Promise.all(items.map(async spec => {
-    try { return await loadItem(spec, rootDir, version, signal); }
+    try { return await loadItem(spec, rootDir, version, signal, ctx.stateDir); }
     catch (err) {
       if (err?.name === 'AbortError' || signal?.aborted) throw err;
       return { kind: 'error', displayPath: spec.displayPath, error: err?.message ?? String(err) };
@@ -333,7 +342,7 @@ export async function workspaceRead(args = {}, ctx = {}) {
       return `=== ${r.dirLabel} (${r.shown}${r.truncated ? `/${r.total}` : ''} entries${r.truncated ? ', truncated' : ''}) ===\n${r.body}`;
     }
     const r = renderFileItem(d, alloc[i], withHash); usedBytes += r.bytes; if (r.truncated) truncated = true;
-    return `=== ${d.displayPath}${r.symTag} ${r.detail} ===\n${r.body}`;
+    return `=== ${d.displayPath}${r.symTag} ${r.detail} version=${d.version} ===\n${r.body}`;
   });
   return `${capAnchor(`READ ${loaded.length} paths (${formatSize(usedBytes)} / ${formatSize(totalBudget)}${truncated ? ', truncated' : ''}${errCount ? `, ${errCount} err` : ''})`)}\n${sections.join('\n')}`;
 }

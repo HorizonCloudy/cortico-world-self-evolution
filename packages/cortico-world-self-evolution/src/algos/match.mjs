@@ -59,6 +59,13 @@ export function parseAnchorSpec(at) {
   return { mode: m[3] ? 'range' : 'single', startLine, startHash: m[2], endLine, endHash: m[4] ?? m[2] };
 }
 
+/** Endpoint tags alone cannot verify the interior of a replacement. */
+export function hasRangeInterior(edit) {
+  if (edit?.at === undefined) return false;
+  const { startLine, endLine } = parseAnchorSpec(edit.at);
+  return endLine > startLine + 1;
+}
+
 /** Verify or uniquely relocate a line anchor within ±window lines. */
 export function relocateAnchor(lines, lineNo, expectedHash, window = 50) {
   if (!Array.isArray(lines) || !lines.length) throw new Error(`WORKSPACE_EDIT_ANCHOR_MISMATCH: anchor ${lineNo}:${expectedHash} on empty file`);

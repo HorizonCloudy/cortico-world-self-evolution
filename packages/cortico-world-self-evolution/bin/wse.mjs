@@ -17,12 +17,14 @@ function parseCliArgs(argv) {
   let missingStateDir = false;
   let unknownOpt = null;
   let limit = 20;
+  let force = false;
   let help = false;
   const pos = [];
 
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '-h' || a === '--help') { help = true; continue; }
+    if (a === '--force') { force = true; continue; }
     if (a === '--state-dir') {
       const next = argv[i + 1];
       if (next === undefined || !next.trim() || next.startsWith('-')) {
@@ -54,7 +56,8 @@ function parseCliArgs(argv) {
   if (missingStateDir) throw new Error('Missing value for --state-dir');
   if (unknownOpt) throw new Error(`Unknown option: ${unknownOpt}`);
   if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('--limit must be a positive integer');
-  return { help, stateDir: stateDir ? resolvePath(process.cwd(), stateDir) : defaultStateDir(), limit, pos };
+  if (force && pos[0] !== 'undo') throw new Error('--force is only valid for undo');
+  return { help, force, stateDir: stateDir ? resolvePath(process.cwd(), stateDir) : defaultStateDir(), limit, pos };
 }
 
 function usage() {
@@ -64,12 +67,12 @@ function usage() {
     'Commands:',
     '  changed [--limit N]    List recent preimage journal entries',
     '  diff <path-or-id>      Show unified diff between preimage and current file',
-    '  undo <path-or-id>      Restore file to preimage (recording reversible undo)',
+    '  undo <path-or-id> [--force]  Restore preimage (--force overwrites later changes)',
   ].join('\n');
 }
 
 async function main() {
-  const { help, stateDir, limit, pos } = parseCliArgs(process.argv.slice(2));
+  const { help, force, stateDir, limit, pos } = parseCliArgs(process.argv.slice(2));
   const [cmd, target] = pos;
   if (help || !cmd) {
     console.log(usage());
@@ -84,7 +87,7 @@ async function main() {
     }
     for (const e of items) {
       const sizeStr = `${e.existed ? e.prevSize : 'new'}->${e.newHash ? e.newSize : 'del'}B`;
-      console.log(`${e.ts}  ${e.id}  ${e.op.padEnd(5)}  ${sizeStr.padEnd(12)}  ${e.path}`);
+      console.log(`${e.ts}  ${e.id}  ${e.status}  ${e.op.padEnd(5)}  ${sizeStr.padEnd(12)}  ${e.path}`);
     }
     return;
   }
@@ -92,13 +95,13 @@ async function main() {
   if (cmd === 'diff' || cmd === 'undo') {
     if (!target) throw new Error(`Missing <path-or-id> for ${cmd}`);
     if (cmd === 'diff') {
-      const out = await diffPreimage(stateDir, target);
+      const out = await diffPreimage(stateDir, target, { allowPending: true });
       process.stdout.write(out ? (out.endsWith('\n') ? out : `${out}\n`) : '(no changes)\n');
       return;
     }
-    const res = await restorePreimage(stateDir, target);
+    const res = await restorePreimage(stateDir, target, { force });
     const verb = res.action === 'removed' ? 'Removed' : 'Restored';
-    console.log(`${verb} ${res.path} (from ${res.entry.id}; undo id=${res.undoEntry.id})`);
+    console.log(`${verb} ${res.path} (from ${res.entry.status === 'pending' ? 'verified pending ' : ''}${res.entry.id}; undo id=${res.undoEntry.id})`);
     return;
   }
 

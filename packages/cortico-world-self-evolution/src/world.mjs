@@ -139,6 +139,7 @@ export function createWorld(ctx = {}, deps = {}) {
     const impl = await resolveImpl(spec.name);
     const toolCtx = {
       rootDir: config.rootDir, stateDir: config.stateDir, withHash: config.withHash, strictCritical: config.strictCritical,
+      deploymentDir: ctx.deploymentDir ?? ctx.botDir, criticalPaths: ctx.criticalPaths,
       maxLogBytes: config.maxLogBytes, defaultWaitSec: config.defaultWaitSec, defaultTimeoutSec: config.defaultTimeoutSec,
       loginShell: config.loginShell, useScope: config.useScope,
       ...(config.permissions.has('execute') && { jobManager: ensureJobs(), sessionManager: ensureSessions() }), signal,

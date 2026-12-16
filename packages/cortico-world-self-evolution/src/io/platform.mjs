@@ -19,7 +19,17 @@ export async function findPython(env = process.env) {
   return null;
 }
 
-const PS_UTF8 = '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding';
+// Detached Windows processes may have redirected handles but no console code page.
+const PS_UTF8 = `$ProgressPreference = 'SilentlyContinue'
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+try { [Console]::OutputEncoding = $OutputEncoding } catch {
+  $__wse_out = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), $OutputEncoding)
+  $__wse_err = [IO.StreamWriter]::new([Console]::OpenStandardError(), $OutputEncoding)
+  $__wse_out.AutoFlush = $__wse_err.AutoFlush = $true
+  [Console]::SetOut($__wse_out)
+  [Console]::SetError($__wse_err)
+}`;
+
 export function powerShellSpec(script, pathEnv = process.env.PATH, platform = process.platform) {
   const win = platform === 'win32';
   const hasPwsh = win && (pathEnv ?? '').split(';').some(dir => dir && existsSync(join(dir, 'pwsh.exe')));
@@ -29,6 +39,12 @@ export function powerShellSpec(script, pathEnv = process.env.PATH, platform = pr
   // Leave room for the executable and switches within the Windows command line limit.
   if (win && source.length > 11000) return { bin, args, fileSource: '\uFEFF' + source };
   const encoded = Buffer.from(source, 'utf16le').toString('base64');
+  // Windows PowerShell 5.1 serializes progress on stderr under -EncodedCommand
+  // even in Text mode. Decode inside -Command so stdin and real errors stay intact.
+  if (bin === 'powershell.exe') {
+    const command = `& ([ScriptBlock]::Create([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('${encoded}'))))`;
+    return { bin, args: [...args, '-Command', command] };
+  }
   return { bin, args: [...args, '-EncodedCommand', encoded] };
 }
 

@@ -11,11 +11,13 @@ import { windows, node, delayed, rows } from '../commands.mjs';
 
 function makeCtx(t) {
   const dir = mkdtempSync(join(tmpdir(), 'wse-run-test-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const rootDir = join(dir, 'work');
   const stateDir = join(dir, 'state');
   const jobManager = new JobManager({ stateDir });
-  t.after(() => jobManager.dispose());
+  t.after(async () => {
+    await jobManager.dispose();
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+  });
   return { rootDir, stateDir, jobManager, useScope: false };
 }
 

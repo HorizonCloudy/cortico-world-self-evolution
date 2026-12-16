@@ -10,8 +10,8 @@
 
 - Linux / macOS 用 bash，缺少时回退到 sh。Windows 优先用 pwsh，其次为 powershell.exe，无需 Git Bash 或 WSL。`session: "shell"` 使用当前平台的解释器，Windows 下 `bash`、`sh` 也映射到 `powershell`。
 - 普通命令可用 `command` 和 `args` 直接传参。Windows 路径可用 `C:/src/app.mjs:10-20` 或 JSON 字符串 `"C:\\src\\app.mjs#myFn"`。没有 `diff` 时，`wse diff` 使用内置 JS 实现。
-- Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。Windows / macOS 和未启用 systemd 的 Linux 上，后台作业随宿主进程运行。搜索和持久会话始终随宿主运行。
-- Python 会话需要 Python 3，依次探测 `python3`、`python`、`py -3`。语法检查缺少相应解释器或模块时跳过。`exec` 设置的可执行位仅适用于 POSIX。
+- Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。其他平台正常关闭宿主时会取消本地后台作业。搜索和持久会话始终随宿主运行。
+- Python 会话需要 Python 3，依次探测 `python3`、`python`、`py -3`。普通文件跳过语法检查时会说明原因。默认启用 `strictCritical`，关键文件只有通过校验才能写入。`exec` 设置的可执行位仅适用于 POSIX。
 
 `cortico-world-self-evolution` 包本身零外部运行时依赖、无内置遥测、无主动外连。通过 `workspace_run` 执行的 shell 命令与当前宿主账户具有相同的网络访问权限。
 
@@ -30,7 +30,7 @@
 - **`N:hh|` line-hash anchors & `#symbol` slicing** for safe, low-token atomic edits (`workspace_read` + `workspace_edit`).
 - **10s soft-timeout auto-backgrounding** for both `workspace_run` and `workspace_search`, with completion auto-wake. Linux user systemd services can survive host reloads.
 - **Persistent stateful REPL sessions** (`shell`, `powershell`, `python`, `node`, or named sessions) via `workspace_run.session` + `workspace_job(action:"input")`.
-- **Post-write syntax gate** across 13 code/config extensions and **atomic `preimage` rollback** (`wse changed` / `wse diff` / `wse undo`).
+- **Syntax checks** across 13 code/config extensions. `wse changed` lists pending operations. `wse undo` checks the current contents before reverting. Use `--force` to discard later edits to a committed file.
 - **Single-point `.env` secret redaction** on tool receipts and background notifications.
 
 ## Install & Configure

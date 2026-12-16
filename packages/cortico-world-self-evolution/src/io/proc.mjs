@@ -5,6 +5,7 @@ import { chmod, mkdir, open, readFile, stat, unlink, writeFile } from 'node:fs/p
 import { constants as osConstants, tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { setImmediate as nextTurn, setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { trimHeadTailBytes } from '../algos/budget.mjs';
 import { utf8ByteLength } from '../algos/lines.mjs';
@@ -230,8 +231,23 @@ const killOptions = { windowsHide: true, timeout: 5000, stdio: 'ignore' };
 export async function killProcessTree(pid, { unit, processEnv, child } = {}) {
   const hasPid = Number.isInteger(pid) && pid > 0;
   if (hasPid && windows) {
+    // Register before closing stdin: an idle REPL may exit on EOF.
+    const closed = child && child.exitCode === null && child.signalCode === null
+      ? new Promise(resolve => child.once('close', resolve)) : null;
+    for (const pipe of child?.stdio ?? []) pipe?.destroy();
     try { await execFileAsync('taskkill', taskkillArgs(pid), killOptions); }
     catch { killDirect(pid, child); }
+    if (closed) {
+      const timeout = new AbortController();
+      try {
+        await Promise.race([closed, sleep(1500, undefined, { signal: timeout.signal })]);
+        if (child.exitCode === null && child.signalCode === null) killDirect(pid, child);
+      } finally { timeout.abort(); }
+    } else if (!child) {
+      for (let i = 0; i < 60 && probePid(pid) === 'alive'; i++) await sleep(25);
+    }
+    // ProcessWrap is released by libuv after the close callback returns.
+    await nextTurn();
   } else if (hasPid) killDirect(pid);
   if (unit) await cleanupSystemdService(unit, { processEnv });
   return Boolean(hasPid || unit);
@@ -432,7 +448,8 @@ export async function runProcess({
     const hasStdin = stdin !== undefined && stdin !== null;
     child = spawn(shellBin, shellArgs, {
       cwd, env: spawnEnv, stdio: [hasStdin ? 'pipe' : 'ignore', logHandle.fd, logHandle.fd],
-      detached: !windows, windowsHide: true,
+      // A JobManager spawn can outlive its parent after the foreground wait.
+      detached: !windows || Boolean(jobId), windowsHide: true,
     });
     if (hasStdin && child.stdin) { child.stdin.on('error', () => {}); child.stdin.end(stdin); }
   } catch (err) {
@@ -488,7 +505,10 @@ export async function runProcess({
   });
 
   if (signal?.aborted) cancel('aborted');
-  return { pid: child.pid, unit: null, backend: 'spawn', logPath: resolvedLog, done, cancel, detach: () => {}, getLogSize };
+  return {
+    pid: child.pid, unit: null, backend: 'spawn', logPath: resolvedLog, done, cancel, getLogSize,
+    detach: () => {}, unref: () => child.unref(),
+  };
 }
 
 /** Read a head+tail byte-bounded view of logPath without loading huge logs into memory. */

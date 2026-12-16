@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, writeFile, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { lineHash } from '../../src/algos/lines.mjs';
 import { readJournal, restorePreimage, statFile, statVersion } from '../../src/io/fsx.mjs';
+import { workspaceRead } from '../../src/tools/read.mjs';
 import { workspaceEdit, workspaceWrite } from '../../src/tools/edit.mjs';
 
 async function makeCtx(t) {
@@ -125,8 +126,9 @@ test('workspaceEdit handles at-anchors, line ranges, 3-level old match, syntax g
   assert.match(await readFile(join(ctx.rootDir, 'app.mjs'), 'utf8'), /^  return \(a \+ b\) \* 1;$/m);
 
   // Critical path edit warns with preimage backup id and wse undo, and rejects invalid syntax pre-replace
-  await workspaceWrite({ path: 'providers/test/.env', text: 'KEY=val1\n' }, ctx);
-  const eCrit = await workspaceEdit({ path: 'providers/test/.env', old: 'KEY=val1', new: 'KEY=val2' }, ctx);
+  const relaxed = { ...ctx, strictCritical: false };
+  await workspaceWrite({ path: 'providers/test/.env', text: 'KEY=val1\n' }, relaxed);
+  const eCrit = await workspaceEdit({ path: 'providers/test/.env', old: 'KEY=val1', new: 'KEY=val2' }, relaxed);
   assert.match(eCrit, /CRITICAL PATH BACKUP.*id=([a-z0-9-]+).*wse undo \1/);
 
   await workspaceWrite({ path: 'deployment/config.json', text: '{\n  "port": 9000\n}\n' }, ctx);
@@ -158,9 +160,12 @@ test('workspaceEdit handles at-anchors, line ranges, 3-level old match, syntax g
   assert.equal(await readFile(join(ctx.rootDir, 'app.mjs'), 'utf8'), beforeBroken);
 });
 
-test('passed and skipped checks keep write and edit receipts compact', async t => {
+test('passed checks stay compact and unsupported checks are explicit', async t => {
   const ctx = await makeCtx(t);
-  for (const path of ['data.json', 'notes.txt', 'deployment/config.json', 'deployment/.env']) {
+  await assert.rejects(workspaceWrite({ path: 'deployment/.env', text: 'KEY=val' }, ctx), /skipped: unsupported-extension/);
+  const notes = await workspaceWrite({ path: 'notes.txt', text: '1' }, ctx);
+  assert.match(notes, /syntax: skipped .*unsupported-extension/);
+  for (const path of ['data.json', 'deployment/config.json']) {
     const write = await workspaceWrite({ path, text: '1' }, ctx);
     const edit = await workspaceEdit({ path, old: '1', new: '2', preview: false }, ctx);
     for (const receipt of [write, edit]) {
@@ -183,4 +188,41 @@ test('integrity === resynced blocks workspaceWrite and workspaceEdit cleanly', a
     /WORKSPACE_TRANSPORT_RESYNCED/,
   );
   assert.equal(await readFile(join(ctx.rootDir, 'safe.txt'), 'utf8'), 'original\n');
+});
+
+test('range anchors detect equal-length interior changes across contexts until a fresh read', async t => {
+  const ctx = await makeCtx(t);
+  const path = 'list.txt', file = join(ctx.rootDir, path);
+  await mkdir(ctx.rootDir);
+  await writeFile(file, 'first\nold\nlast\n');
+  const shown = await workspaceRead({ paths: [path, 'missing'] }, ctx);
+  const tag = n => shown.split('\n').find(row => row.startsWith(n + ':')).split('|')[0];
+  const edits = [{ at: tag(1) + '-' + tag(3), new: 'first\nbot\nlast' }];
+  const version = shown.match(/version=([0-9:]+)/)[1];
+  await writeFile(file, 'first\nnew\nlast\n');
+  await workspaceRead({ paths: [path] }, { ...ctx, stateDir: ctx.stateDir + '-other' });
+  await assert.rejects(workspaceEdit({ path, edits }, { ...ctx }), /WORKSPACE_CONFLICT.*re-read/);
+  assert.equal(await readFile(file, 'utf8'), 'first\nnew\nlast\n');
+  assert.deepEqual(await readJournal(ctx.stateDir), []);
+  await writeFile(file, 'first\nhuman\nlast\n');
+  await workspaceRead({ paths: [path] }, ctx);
+  await assert.rejects(workspaceEdit({ path, edits, version }, ctx), /WORKSPACE_CONFLICT/);
+  await workspaceEdit({ path, edits }, ctx);
+  assert.equal(await readFile(file, 'utf8'), 'first\nbot\nlast\n');
+});
+
+test('strict configs require completed validation at and beyond 2 MiB, ordinary receipts show skips', async t => {
+  const ctx = await makeCtx(t);
+  const path = 'deployments/demo/config.json', file = join(ctx.rootDir, path);
+  await mkdir(join(ctx.rootDir, 'deployments/demo'), { recursive: true });
+  const limit = 2 * 1024 * 1024;
+  const original = '{"k":1}'.padEnd(limit + 1);
+  await writeFile(file, original);
+  await assert.rejects(workspaceWrite({ path, text: '{'.padEnd(limit) }, ctx), /WORKSPACE_SYNTAX_ERROR.*L1:/);
+  await assert.rejects(workspaceWrite({ path, text: original }, ctx), /skipped: too-large/);
+  await assert.rejects(workspaceEdit({ path, old: '1', new: '?' }, ctx), /skipped: too-large/);
+  assert.equal(await readFile(file, 'utf8'), original);
+  assert.deepEqual(await readJournal(ctx.stateDir, { includePending: true }), []);
+  assert.match(await workspaceWrite({ path: 'ordinary.json', text: original }, ctx), /skipped .*too-large/);
+  assert.match(await workspaceEdit({ path: 'ordinary.json', old: '1', new: '2' }, ctx), /skipped .*too-large/);
 });

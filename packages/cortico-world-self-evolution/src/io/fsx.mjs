@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, rm, stat, unlink } from 'node:fs/promises';
+import { mkdir, open, readFile, realpath, rename, rm, stat, unlink } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -10,7 +10,7 @@ import { privateMode, retryDelay } from './platform.mjs';
 
 const execFileAsync = promisify(execFile);
 const pathLocks = new Map();
-const CRITICAL_RE = /(?:^|\/)(?:deployment[^/]*\/(?:config\.json|\.env(?:\.[^/]+)?)|providers\/[^/]+\/\.env(?:\.[^/]+)?|systemd\/(?:[^/]+\/)*[^/]+\.(?:service|timer|socket))$/i;
+const CRITICAL_RE = /(?:^|\/)(?:(?:deployments\/[^/]+|deployment[^/]*)\/(?:config\.json|\.env(?:\.[^/]+)?)|providers\/[^/]+\/\.env(?:\.[^/]+)?|systemd\/(?:[^/]+\/)*[^/]+\.(?:service|timer|socket))$/i;
 
 const expandHome = raw => (raw === '~' ? homedir() : raw.startsWith('~/') || raw.startsWith('~\\') ? join(homedir(), raw.slice(2)) : raw);
 const sha256 = buf => createHash('sha256').update(buf).digest('hex');
@@ -28,7 +28,7 @@ export function resolvePath(rootDir, rawPath) {
 
 /** Serialize async operations targeting the same resolved file path. */
 export async function withPathLock(targetPath, fn) {
-  const key = resolve(String(targetPath));
+  const key = pathKey(resolve(String(targetPath)));
   const next = (pathLocks.get(key) ?? Promise.resolve()).then(() => fn());
   const settled = next.catch(() => {});
   pathLocks.set(key, settled);
@@ -46,8 +46,39 @@ export async function statFile(targetPath) {
   catch (err) { if (err?.code === 'ENOENT') return null; throw err; }
 }
 
-/** Flag critical config/unit paths for non-blocking backup notices in tool receipts. */
-export const isCriticalPath = targetPath => CRITICAL_RE.test(String(targetPath ?? '').replace(/\\/g, '/'));
+const pathKey = path => process.platform === 'win32' ? path.replaceAll('\\', '/').toLowerCase() : path;
+
+export function isCriticalPath(targetPath, { rootDir, deploymentDir, botDir, criticalPaths = [] } = {}) {
+  if (!targetPath) return false;
+  const normalize = path => pathKey(resolvePath(rootDir, path.replaceAll('\\', '/')));
+  const target = normalize(targetPath);
+  if (CRITICAL_RE.test(target)) return true;
+  const dir = deploymentDir ?? botDir;
+  if (dir && normalize(join(dir, 'config.json')) === target) return true;
+  for (const path of criticalPaths) if (normalize(path) === target) return true;
+  return false;
+}
+
+// Keep only digests, including for streamed reads. Tool contexts are recreated per call.
+const readSnapshots = new Map();
+async function snapshotKey(stateDir, path) {
+  const state = stateDir ? pathKey(resolvePath(process.cwd(), stateDir)) : '';
+  return state + '\0' + pathKey(await realpath(path));
+}
+
+export async function rememberRead(stateDir, path, digest) {
+  const key = await snapshotKey(stateDir, path);
+  readSnapshots.delete(key);
+  readSnapshots.set(key, digest);
+  if (readSnapshots.size > 256) readSnapshots.delete(readSnapshots.keys().next().value);
+}
+
+export async function checkLastRead(stateDir, path, bytes) {
+  const expected = readSnapshots.get(await snapshotKey(stateDir, path));
+  if (expected && expected !== sha256(bytes)) {
+    throw new Error(`WORKSPACE_CONFLICT: ${path} changed since workspace_read, re-read before replacing a range`);
+  }
+}
 
 async function writeBlobIfMissing(stateDir, hash, buf) {
   const dest = blobPath(stateDir, hash);
@@ -145,6 +176,7 @@ export async function atomicReplace(targetPath, bytes, { expectedStat, mode, sta
       await appendJournal(stateDir, { ...entry, status: 'pending' });
     }
     try {
+      if (expectedStat !== undefined) assertExpectedStat(absPath, expectedStat, await statFile(absPath));
       for (let attempt = 0; ; attempt++) {
         try { await renameImpl(temp, absPath); break; }
         catch (error) {
@@ -221,42 +253,55 @@ export async function readJournal(stateDir, { includePending = false, includeAbo
 }
 
 /** List recent preimage journal entries (newest first). */
-export async function listChanges(stateDir, { limit = 20, path: filterPath, includePending = false } = {}) {
+export async function listChanges(stateDir, { limit = 20, path: filterPath, includePending = true } = {}) {
   const entries = await readJournal(stateDir, { includePending });
   const target = filterPath ? resolvePath(process.cwd(), filterPath) : null;
-  return (target ? entries.filter(e => e.path === target) : entries).reverse().slice(0, Math.max(0, limit));
+  return (target ? entries.filter(e => e.path && pathKey(e.path) === pathKey(target)) : entries).reverse().slice(0, Math.max(0, limit));
 }
 
 async function resolveJournalEntry(stateDir, targetOrId, { allowPending = false } = {}) {
   if (typeof targetOrId !== 'string' || !targetOrId.trim()) throw new TypeError('targetOrId is required');
-  const entries = await readJournal(stateDir, { includePending: allowPending });
-  const byId = entries.findLast(e => e.id === targetOrId);
-  if (byId) return byId;
-  const target = resolvePath(process.cwd(), targetOrId);
-  const byPath = entries.findLast(e => e.path === target || e.path === targetOrId);
-  if (byPath) return byPath;
-  const all = await readJournal(stateDir, { includePending: true, includeAborted: true });
-  const uncommitted = all.findLast(e => e.id === targetOrId);
-  if (uncommitted) throw new Error(`WSE_PREIMAGE_UNCOMMITTED: ${targetOrId} (status=${uncommitted.status})`);
-  throw new Error(`WSE_PREIMAGE_NOT_FOUND: ${targetOrId}`);
+  const entries = await readJournal(stateDir, { includePending: true, includeAborted: true });
+  const target = pathKey(resolvePath(process.cwd(), targetOrId));
+  const entry = entries.findLast(e => e.id === targetOrId)
+    ?? entries.findLast(e => e.status !== 'aborted' && e.path && pathKey(e.path) === target);
+  if (!entry) throw new Error(`WSE_PREIMAGE_NOT_FOUND: ${targetOrId}`);
+  if (entry.status === 'aborted' || (entry.status === 'pending' && !allowPending)) {
+    throw new Error(`WSE_PREIMAGE_UNCOMMITTED: ${entry.id} (status=${entry.status})`);
+  }
+  return entry;
 }
 
 /** Restore a file to its recorded preimage while appending a reversible undo journal entry. */
-export async function restorePreimage(stateDir, targetOrId, { allowPending = false } = {}) {
-  const entry = await resolveJournalEntry(stateDir, targetOrId, { allowPending });
+export async function restorePreimage(stateDir, targetOrId, { force = false } = {}) {
+  const entry = await resolveJournalEntry(stateDir, targetOrId, { allowPending: true });
   return withPathLock(entry.path, async () => {
+    const st = await statFile(entry.path);
+    if (st && !st.isFile()) {
+      throw new Error(`WORKSPACE_CONFLICT: ${entry.status} ${entry.id} ${entry.path} (expected=${entry.newHash ?? 'missing'}, actual=not a file)`);
+    }
+    const cur = await snapshotTarget(entry.path, st);
+    const evidence = `expected=${entry.newHash ?? 'missing'}, actual=${cur.hash ?? 'missing'}`;
+    if (entry.status === 'pending') {
+      if (entry.newHash !== cur.hash) {
+        throw new Error(`WSE_PREIMAGE_UNCOMMITTED: pending ${entry.id} (${evidence}, previous=${entry.prevHash ?? 'missing'}), verify ${entry.path} manually`);
+      }
+      await appendJournal(stateDir, { id: entry.id, ts: new Date().toISOString(), status: 'committed' });
+    } else if (force !== true && entry.newHash !== undefined && entry.newHash !== cur.hash) {
+      throw new Error(`WORKSPACE_CONFLICT: ${entry.path} changed (${evidence}), use --force to undo anyway`);
+    }
     if (entry.existed) {
       let prevBytes;
       try { prevBytes = await readFile(blobPath(stateDir, entry.prevHash)); }
       catch (err) { throw new Error(`WSE_PREIMAGE_BLOB_MISSING: ${entry.prevHash}`, { cause: err }); }
-      const res = await atomicReplace(entry.path, prevBytes, { mode: entry.prevMode ?? undefined, stateDir, op: 'undo' });
+      const res = await atomicReplace(entry.path, prevBytes, { expectedStat: st, mode: entry.prevMode ?? undefined, stateDir, op: 'undo' });
       return { action: 'restored', path: entry.path, entry, undoEntry: res.preimage };
     }
-    const cur = await snapshotTarget(entry.path);
     if (cur.existed) await writeBlobIfMissing(stateDir, cur.hash, cur.bytes);
     const baseUndo = makeEntry(entry.path, 'undo', cur, null);
     await appendJournal(stateDir, { ...baseUndo, status: 'pending' });
     try {
+      assertExpectedStat(entry.path, st, await statFile(entry.path));
       await rm(entry.path, { force: true });
     } catch (err) {
       await appendJournal(stateDir, { id: baseUndo.id, ts: new Date().toISOString(), status: 'aborted', path: baseUndo.path }).catch(() => {});
