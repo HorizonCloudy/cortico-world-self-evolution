@@ -6,9 +6,9 @@
 
 | 步骤 | 组件 | 安装位置与用途 |
 |---|---|---|
-| Step 1 必装 | [`cortico-world-self-evolution@3.0.2`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令和工作区图标。 |
-| Step 1 可选 | [`cortico-world-peer-stream@0.2.6`](./packages/cortico-world-peer-stream/) | 副实例。接收派单、纠偏和取消指令，经 `peer_report` 回报。 |
-| Step 2 可选 | [`cortico-world-dynamic-operator@0.1.0`](./packages/cortico-world-dynamic-operator/) | 需要动态工具的实例。提供一个入口和 [6 张内置经验卡](./packages/cortico-world-dynamic-operator/experience-cards/)。 |
+| Step 1 必装 | [`cortico-world-self-evolution@3.0.3`](./packages/cortico-world-self-evolution/) | 主实例。提供六个工具、`wse` 回滚命令和工作区图标。 |
+| Step 1 可选 | [`cortico-world-peer-stream@0.2.7`](./packages/cortico-world-peer-stream/) | 副实例。接收派单、纠偏和取消指令，经 `peer_report` 回报。 |
+| Step 2 可选 | [`cortico-world-dynamic-operator@0.1.1`](./packages/cortico-world-dynamic-operator/) | 需要动态工具的实例。提供一个入口和 [6 张内置经验卡](./packages/cortico-world-dynamic-operator/experience-cards/)。 |
 | Step 2 可选 | [`experience-distiller`](./toolkit/experience-distiller/) | 仓库内的离线脚本。从本地调用统计生成脱敏报告。使用内置卡无需运行它。 |
 
 ## 安装前先确认权限
@@ -24,7 +24,7 @@
 在主实例的 Cortico 扩展目录安装核心包。
 
 ```bash
-npm install --save-exact cortico-world-self-evolution@3.0.2
+npm install --save-exact cortico-world-self-evolution@3.0.3
 ```
 
 将以下配置合并到实例配置中。先创建工作目录和独立状态目录，按实际位置调整路径。相对路径从进程工作目录解析。
@@ -54,7 +54,7 @@ npm install --save-exact cortico-world-self-evolution@3.0.2
 在副实例的扩展目录运行以下命令。
 
 ```bash
-npm install --save-exact cortico-world-peer-stream@0.2.6
+npm install --save-exact cortico-world-peer-stream@0.2.7
 ```
 
 按 [副实例配置示例](./packages/cortico-world-peer-stream/deploy/config.worker.example.json) 设置回环监听、回调地址及两端密钥。只绑定回环地址，密钥文件权限设为 `0600`。需要读写文件的副实例也要安装工作区包。用 [工具链](./toolkit/README.md) 中的 `dispatch status all` 检查状态，再派单。部署模板包含 `allowSelfPatch: false` 权限设置。
@@ -64,7 +64,7 @@ npm install --save-exact cortico-world-peer-stream@0.2.6
 在需要动态工具的实例扩展目录安装桥接包。
 
 ```bash
-npm install --save-exact cortico-world-dynamic-operator@0.1.0
+npm install --save-exact cortico-world-dynamic-operator@0.1.1
 ```
 
 在 `worlds` 下添加 `"world-operator": {"enabled": true}`，重新加载实例，调用 `world_operator({"action":"catalog"})`。初始目录为空。按 [桥接包示例](./packages/cortico-world-dynamic-operator/README.md) 注册已安装的 API 6 World 后，再查目录，选择 ID 并按 `mount → call → unmount` 操作。单次调用可用 `exec`。
