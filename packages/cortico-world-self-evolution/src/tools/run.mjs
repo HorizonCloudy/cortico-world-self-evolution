@@ -132,7 +132,7 @@ async function runSteps(steps, baseCwd, opts) {
     return { label, invocation: invocation(st, `steps[${i}]: `), stdin: st.stdin, cwd: st.cwd !== undefined ? resolvePath(baseCwd, st.cwd) : baseCwd, maxChars: st.maxOutputChars };
   });
 
-  const { jobManager, env, waitSec, timeoutMs, outputBudget, explicitBudget, maxLogBytes, loginShell, useScope, signal } = opts;
+  const { jobManager, env, waitSec, waitNote, timeoutMs, outputBudget, explicitBudget, maxLogBytes, loginShell, useScope, signal } = opts;
   const startedAt = performance.now();
   const done = [];
 
@@ -159,7 +159,7 @@ async function runSteps(steps, baseCwd, opts) {
     if (res.status === 'running') {
       const partial = await readLogView(res.logPath, Math.min(outputBudget, 4096), { headRatio: 0 });
       const remaining = parsed.slice(i + 1);
-      const lines = [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (step ${i + 1}/${parsed.length} ${st.label}, running >${fmtSec(waitSec)}, will auto-wake on exit)`), `log: ${res.logPath}`];
+      const lines = [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (step ${i + 1}/${parsed.length} ${st.label}, running >${fmtSec(waitSec)}${waitNote ? `, ${waitNote}` : ''}, will auto-wake on exit)`), `log: ${res.logPath}`];
       if (remaining.length) {
         lines.push(`remaining steps not started (${remaining.length}): ${remaining.map((s, k) => `${i + 2 + k}:${s.label}`).join(', ')}`);
       }
@@ -223,7 +223,11 @@ export async function workspaceRun(args = {}, ctx = {}) {
   if (rawOut !== undefined && (!Number.isSafeInteger(rawOut) || rawOut < 1)) throw new TypeError('budget must be a positive integer');
   const explicitBudget = rawOut !== undefined;
   const outputBudget = explicitBudget ? Math.min(MAX_OUTPUT_BYTES, rawOut) : DEFAULT_OUTPUT_BYTES;
-  const waitSec = resolveWaitSec(wait, waitMs, ctx?.defaultWaitSec ?? DEFAULT_WAIT_SEC);
+  const defaultWaitSec = ctx?.defaultWaitSec ?? DEFAULT_WAIT_SEC;
+  const requestedWaitSec = resolveWaitSec(wait, waitMs, defaultWaitSec);
+  // Explicit wait may shorten the foreground window but never extend it: long commands always background.
+  const waitSec = Math.min(requestedWaitSec, defaultWaitSec);
+  const waitNote = requestedWaitSec > waitSec ? `wait ${fmtSec(requestedWaitSec)} capped` : '';
   const effTimeoutMs = resolveTimeoutMs(timeout, timeoutMs, ctx?.defaultTimeoutSec);
   const cleanEnv = validateEnv(env);
   const baseCwd = resolvePath(process.cwd(), ctx?.rootDir || process.cwd());
@@ -234,7 +238,7 @@ export async function workspaceRun(args = {}, ctx = {}) {
 
   if (steps !== undefined) {
     if (!jobManager) throw new Error('WORKSPACE_JOBS_UNAVAILABLE');
-    return runSteps(steps, workDir, { jobManager, env: cleanEnv, waitSec, timeoutMs: effTimeoutMs, outputBudget, explicitBudget, maxLogBytes, loginShell, useScope, signal });
+    return runSteps(steps, workDir, { jobManager, env: cleanEnv, waitSec, waitNote, timeoutMs: effTimeoutMs, outputBudget, explicitBudget, maxLogBytes, loginShell, useScope, signal });
   }
 
   let res;
@@ -270,7 +274,7 @@ export async function workspaceRun(args = {}, ctx = {}) {
   }
   if (res.status === 'running') {
     const sessLabel = res.session ? `session=${res.session}${res.newSession ? '(new)' : ''}, ` : '';
-    const tag = `${sessLabel}running >${fmtSec(waitSec)}, will auto-wake on exit`;
+    const tag = `${sessLabel}running >${fmtSec(waitSec)}${waitNote ? `, ${waitNote}` : ''}, will auto-wake on exit`;
     return [capAnchor(`RUN bg id=${res.id} pid=${res.pid} (${tag})`), `log: ${res.logPath}`, view.text].filter(Boolean).join('\n');
   }
   const exitLabel = res.code ?? res.signal ?? 'null';

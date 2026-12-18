@@ -303,7 +303,11 @@ export async function workspaceSearch(args = {}, ctx = {}) {
   const resolvedSort = sort ?? (pattern === undefined ? 'mtime' : 'path');
   if (resolvedSort !== 'path' && resolvedSort !== 'mtime') throw new TypeError('sort must be "path" or "mtime"');
   if (maxDepth !== undefined && (!Number.isSafeInteger(maxDepth) || maxDepth < 1 || maxDepth > 20)) throw new TypeError('maxDepth must be 1..20');
-  const waitSec = resolveWaitSec(wait, waitMs, ctx?.defaultSearchWaitSec ?? ctx?.defaultWaitSec ?? 10);
+  const defaultWaitSec = ctx?.defaultSearchWaitSec ?? ctx?.defaultWaitSec ?? 10;
+  const requestedWaitSec = resolveWaitSec(wait, waitMs, defaultWaitSec);
+  // Explicit wait may shorten the foreground window but never extend it: long searches always background.
+  const waitSec = Math.min(requestedWaitSec, defaultWaitSec);
+  const waitNote = requestedWaitSec > waitSec ? `, wait ${fmtSec(requestedWaitSec)} capped` : '';
 
   const rootPath = resolvePath(ctx?.rootDir ?? process.cwd(), path ?? '.');
   const st = await statFile(rootPath);
@@ -345,7 +349,7 @@ export async function workspaceSearch(args = {}, ctx = {}) {
   if (res.status === 'done') return res.output;
   const pathLabel = path?.trim() || '.';
   return [
-    capAnchor(`SEARCH bg id=${res.id} (running >${fmtSec(waitSec)}, path=${pathLabel}, will auto-wake on exit)`),
+    capAnchor(`SEARCH bg id=${res.id} (running >${fmtSec(waitSec)}${waitNote}, path=${pathLabel}, will auto-wake on exit)`),
     `log: ${res.logPath}`,
     '正在扫描大目录，可用 workspace_job(action="cancel", id=...) 取消，或等待结束自动唤醒。',
   ].join('\n');

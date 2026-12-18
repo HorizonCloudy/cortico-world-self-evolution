@@ -297,6 +297,35 @@ test('WSE-P2-02: workspaceRun supports persistent bash/python/node sessions with
   await assert.rejects(workspaceRun({ steps: Array.from({ length: 13 }, (_, i) => ({ script: `echo ${i}` })) }, ctx), /1\.\.12/);
 });
 
+test('E2: explicit wait cannot extend the foreground window past defaultWaitSec', async t => {
+  const ctx = makeCtx(t);
+  ctx.defaultWaitSec = 0.25;
+  await mkdir(ctx.rootDir, { recursive: true });
+
+  // A long command with a large explicit wait backgrounds at the cap instead of blocking for a minute.
+  const startedAt = Date.now();
+  const capped = await workspaceRun({ script: 'sleep 1; echo CAP_DONE', wait: 60 }, ctx);
+  const elapsedMs = Date.now() - startedAt;
+  assert.ok(elapsedMs < 900, `explicit wait must be capped near 250ms, took ${elapsedMs}ms`);
+  const head = capped.split('\n')[0];
+  assert.match(head, /^RUN bg id=\S+ pid=\d+ \(running >250ms, wait 60s capped, will auto-wake on exit\)$/);
+  const id = head.match(/id=(\S+)/)[1];
+  const done = await workspaceJob({ action: 'wait', id, wait: 5 }, ctx);
+  assert.match(done.split('\n')[0], /^JOB \S+ done exit=0 \(/);
+  assert.match(done, /CAP_DONE/);
+
+  // wait below the cap still shortens the foreground window.
+  const startedShort = Date.now();
+  const shorter = await workspaceRun({ script: 'sleep 0.6; echo SHORT_DONE', wait: 0.05 }, ctx);
+  assert.ok(Date.now() - startedShort < 600, 'a wait below the cap must still be honored');
+  assert.match(shorter.split('\n')[0], /^RUN bg id=\S+ pid=\d+ \(running >50ms, will auto-wake on exit\)$/);
+
+  // Fast commands keep the inline receipt even when the requested wait is large.
+  const fast = await workspaceRun({ script: 'echo FAST_OK', wait: 60 }, { ...ctx, defaultWaitSec: 10 });
+  assert.match(fast.split('\n')[0], /^RUN exit=0 \(/);
+  assert.match(fast, /FAST_OK/);
+});
+
 test('wse CLI reachable in workspaceRun, 15% ok slack, session rebuild (new), and [gb18030] tag', async t => {
   const ctx = makeCtx(t);
   await mkdir(ctx.rootDir, { recursive: true });

@@ -237,7 +237,7 @@
             "type": "integer",
             "minimum": 0,
             "maximum": 600,
-            "description": "Seconds before backgrounding (default 10, max 600)."
+            "description": "Foreground seconds before backgrounding (default 10; values above 10 are capped so long commands return a job id for workspace_job)."
           },
           "timeout": {
             "type": "integer",
@@ -325,7 +325,7 @@
       "key": "worlds.workspace.envPrompt",
       "title": "自我进化 · 工具 · 环境提示词",
       "role": "envPrompt",
-      "content": "「自我进化」（workspace）：宿主账户全权限，默认目录 `{{workspace.root}}`，脚本用 {{workspace.shell}}。\n- 读搜锚点 `行号:标签|`，已有文件用 `workspace_edit`，新文件用 `workspace_write`。\n{{workspace.syntaxHint | - 回执报 `syntax` 错，可能在传输中受损或写错，立即按行号修复。}}\n- 多步用 `workspace_run.steps`。run/search 超过 wait（默认10秒）转后台，结束会自动唤醒你。仅 Linux 用户级 systemd 可让普通命令跨重载保活（useScope）。\n- 用 `workspace_job.wait` 等结果，截断时用 `workspace_read` 读日志。\n"
+      "content": "「自我进化」（workspace）：宿主账户全权限，默认目录 `{{workspace.root}}`，脚本用 {{workspace.shell}}。\n- 读搜锚点 `行号:标签|`，已有文件用 `workspace_edit`，新文件用 `workspace_write`。\n{{workspace.syntaxHint | - 回执报 `syntax` 错，可能在传输中受损或写错，立即按行号修复。}}\n- 多步用 `workspace_run.steps`。run/search 前台最多等 `wait` 秒（默认10秒，`wait` 只能缩短不能延长），超时自动转后台并返回 job id（结束会自动唤醒你），用 `workspace_job` 跟踪。仅 Linux 用户级 systemd 可让普通命令跨重载保活（useScope）。\n- 用 `workspace_job.wait` 等结果，截断时用 `workspace_read` 读日志。\n"
     }
   ]
 }

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -117,6 +117,28 @@ test('workspaceSearch lists newest files without pattern and supports Node fallb
   assert.ok(budgeted.split('\n')[0].length <= 160);
   assert.match(budgeted.split('\n')[0], /shown\)/);
   assert.match(budgeted, /more hits omitted/);
+});
+
+test('E2: workspaceSearch caps an explicit wait at the default wait', async t => {
+  const base = await mkdtemp(join(tmpdir(), 'wse-search-cap-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const root = join(base, 'root');
+  await mkdir(root, { recursive: true });
+  const slowRg = join(base, 'slow-rg.mjs');
+  await writeFile(slowRg, '#!/usr/bin/env node\nawait new Promise(r => setTimeout(r, 400));\nprocess.exit(1);\n', 'utf8');
+  await chmod(slowRg, 0o755);
+  const jobs = new JobManager({ stateDir: join(base, 'state') });
+  t.after(() => jobs.dispose({ cancelAll: true }));
+
+  const startedAt = Date.now();
+  const bg = await workspaceSearch(
+    { pattern: 'slow-result', wait: 60 },
+    { rootDir: root, rgBin: slowRg, jobManager: jobs, defaultWaitSec: 0.05 },
+  );
+  assert.ok(Date.now() - startedAt < 300, 'explicit wait must be capped near 50ms');
+  assert.match(bg, /^SEARCH bg id=\S+ \(running >50ms, wait 60s capped, path=\., will auto-wake on exit\)/);
+  const id = bg.match(/^SEARCH bg id=(\S+)/)[1];
+  await jobs.cancel(id);
 });
 
 test('workspaceSearch backgrounds after wait, writes the full result, wakes on completion, and cancels cleanly', async t => {

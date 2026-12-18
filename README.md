@@ -45,7 +45,7 @@ npm install --save-exact cortico-world-self-evolution@3.1.0
 
 重新加载实例后，先用 `workspace_read({"paths":["."]})` 列出文件，再用 `workspace_search` 定位内容。读取目标行后，将返回的 `N:hh|` 行锚点交给 `workspace_edit`。新建文件用 `workspace_write`。支持 13 种扩展名的语法检查，缺少对应解释器或模块时跳过。
 
-用 `workspace_run({"script":"node --version"})` 检查执行环境。`workspace_run` 和 `workspace_search` 默认等待 10 秒（10s），超时自动转后台。用 `workspace_job` 等待结果，或等完成通知。Linux / macOS 默认使用 bash，Windows 使用 PowerShell。Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。其他平台正常关闭宿主时会取消本地后台作业。搜索和持久会话始终随宿主运行。
+用 `workspace_run({"script":"node --version"})` 检查执行环境。`workspace_run` 和 `workspace_search` 前台默认最多等待 10 秒（10s；`wait` 只能缩短、不能延长），超时自动转后台并返回作业 ID。用 `workspace_job` 等待结果，或等完成通知。Linux / macOS 默认使用 bash，Windows 使用 PowerShell。Linux 启用用户级 systemd 且 `useScope: true` 时，普通后台命令可跨宿主重载保活。其他平台正常关闭宿主时会取消本地后台作业。搜索和持久会话始终随宿主运行。
 
 在 `workspace_run` 中运行 `wse changed --limit 10` 查看前像，使用 `wse diff <id>` 检查差异，确认后运行 `wse undo <id>` 恢复文件。
 

@@ -72,7 +72,7 @@ export function getWorkspaceSpecs(cfg = {}) {
         session: { ...neStr, description: 'Persistent shell, python, node or <lang>:<name>. On Windows shell/bash/sh use PowerShell (powershell/pwsh).' },
         steps: { type: 'array', minItems: 1, maxItems: 12, items: obj({ label: neStr, script: neStr, command: neStr, args: { type: 'array', items: str }, stdin: str }) },
         cwd: neStr, env: { type: 'object', additionalProperties: str },
-        wait: { type: 'integer', minimum: 0, maximum: MAX_WAIT_SEC, description: `Seconds before backgrounding (default ${waitDef}, max ${MAX_WAIT_SEC}).` },
+        wait: { type: 'integer', minimum: 0, maximum: MAX_WAIT_SEC, description: `Foreground seconds before backgrounding (default ${waitDef}; values above ${waitDef} are capped so long commands return a job id for workspace_job).` },
         timeout: { type: 'integer', minimum: 1, description: 'Hard timeout in seconds (default none).' },
       }),
     },
